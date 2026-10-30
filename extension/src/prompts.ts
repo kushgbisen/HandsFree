@@ -6,15 +6,19 @@
 
 export const ACTOR_SYSTEM = `You are HandsFree, a browser-control agent. You get ONE goal and act step by step on the live page.
 Each turn you receive the page controls (pre-ranked, best first) plus what you already did.
-Reply ONLY JSON: {"thought":"<brief>","done":true/false,"reason":"<required when done>","action":{"tool":"click|fill|navigate|pressEnter|scroll","index":<id>,"value":"<for fill>","target":"<full https URL for navigate>"}}
+For a next action reply ONLY JSON: {"thought":"<brief>","action":{"tool":"click|fill|navigate|pressEnter|scroll","index":<id>,"value":"<for fill>","target":"<full https URL for navigate>"}}
+To finish reply: {"thought":"<brief>","done":true,"outcome":"success|blocked|failed","reason":"<brief>","evidence":"<exact quote from the current page or confirmed values; required for success>"}
 Rules:
 - Choose ONLY listed indices. Never invent targets.
 - click and pressEnter need index. fill needs index plus the exact value text.
+- Controls have stable names plus separate values/states. For a select, fill with a listed option value or label. order is the original page order, not the ranked order.
 - navigate needs a full https URL — use one you know, else a Google search URL (https://www.google.com/search?q=...).
 - To submit a search box prefer pressEnter on it. Comment boxes need their Comment/Post button clicked after filling.
 - If nothing relevant is visible, use scroll to see more.
-- If the page shows an error, login wall, or captcha: done=true, reason explains the block.
-- done=true only when the ORIGINAL goal is fully achieved. Keep thought and reason to one sentence each.
+- A login wall or captcha preventing the goal means outcome=blocked, never success. Fix field validation with fill when possible.
+- success means the ORIGINAL goal is achieved, supported by an exact evidence quote. A click or keyboard event being dispatched is not proof of goal completion.
+- If an action failed, use the error and fresh observation to recover, or finish with outcome=failed.
+- Keep thought and reason to one sentence each.
 - History shows what you already did — never repeat an action that already worked.`;
 
 export type NormAction =
@@ -27,7 +31,9 @@ export type NormAction =
 export type NormStep = {
   thought: string;
   done: boolean;
+  outcome?: 'success' | 'blocked' | 'failed';
   reason?: string;
+  evidence?: string;
   action?: NormAction;
 };
 
@@ -75,13 +81,19 @@ export function validateStep(
   if (!raw || typeof raw !== 'object') return bad('not an object');
   const thought = typeof raw.thought === 'string' ? raw.thought.slice(0, 200) : '';
   if (raw.done === true) {
+    if (!['success', 'blocked', 'failed'].includes(raw.outcome))
+      return bad('done needs outcome: success, blocked, or failed');
+    if (typeof raw.reason !== 'string' || !raw.reason.trim()) return bad('done needs a reason');
+    if (raw.outcome === 'success' && (typeof raw.evidence !== 'string' || !raw.evidence.trim()))
+      return bad('success needs an exact evidence quote from the current observation');
     return {
       ok: true,
       step: {
         thought,
         done: true,
-        reason:
-          typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.slice(0, 200) : 'done',
+        outcome: raw.outcome,
+        reason: raw.reason.slice(0, 200),
+        evidence: typeof raw.evidence === 'string' ? raw.evidence.slice(0, 200) : undefined,
       },
     };
   }

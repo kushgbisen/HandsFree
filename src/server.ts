@@ -1,5 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initBrowser, getPage, getBrowser } from './browser/launch.js';
@@ -8,13 +9,16 @@ import { plan, type Plan } from './agent/planner.js';
 import { execute, queue } from './agent/loop.js';
 import { verify } from './agent/verifier.js';
 import { injectHud, updateHud } from './browser/hud.js';
+import { listenAvailable, selectPort, startupTarget } from './startup.js';
+
+const projectEnv = dotenv.config().parsed;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const port = Number(process.env.PORT) || 3000;
-const testUrl = process.env.TEST_URL ?? `http://localhost:${port}/`;
+let port = 3000;
+let testUrl = process.env.TEST_URL ?? `http://localhost:${port}/`;
 
 app.use(express.json());
 // pill controls injected on external sites POST cross-origin — allow it
@@ -245,7 +249,12 @@ app.post('/command', async (req, res) => {
   }
 });
 
-const server = app.listen(port, async () => {
+const server = createServer(app);
+
+async function start(): Promise<void> {
+  const requestedPort = selectPort(process.env, projectEnv);
+  port = await listenAvailable(server, requestedPort);
+  testUrl = startupTarget(process.env.TEST_URL, requestedPort, port);
   console.log(`[server] listening on http://localhost:${port}`);
   console.log(`[server] HUD at http://localhost:${port}/  — say "click sign in"`);
   try {
@@ -258,4 +267,11 @@ const server = app.listen(port, async () => {
   } catch (err) {
     console.warn('[server] browser init failed (will retry on first /command):', err);
   }
+}
+
+start().catch((error: unknown) => {
+  console.error(
+    `[server] startup failed: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  process.exitCode = 1;
 });

@@ -406,6 +406,25 @@ type Candidate = {
   description: string;
   method?: string;
   role?: string;
+  name?: string;
+  value?: string;
+  href?: string;
+  order?: number;
+  checked?: boolean;
+  selected?: boolean;
+  sensitive?: boolean;
+  options?: Array<{ label: string; value: string }>;
+};
+
+type ToolReceipt = {
+  ok: true;
+  tool: 'click' | 'fill' | 'pressEnter' | 'scroll';
+  targetId?: number;
+  valueMatches?: boolean;
+  changed?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  submission?: 'form' | 'keyboard';
 };
 
 // Broad net — the role filter below decides what is truly actionable.
@@ -463,18 +482,21 @@ function accessibleName(el: Element): string {
   }
   const id = el.id;
   if (id) {
-    const label = document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim();
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const label = root.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim();
     if (label) return label;
-    const wrapping = (el as HTMLElement).closest('label')?.textContent?.trim();
-    if (wrapping) return wrapping;
   }
+  const wrapping = (el as HTMLElement).closest('label')?.textContent?.trim();
+  if (wrapping) return wrapping;
+  const field = ['textbox', 'searchbox', 'combobox'].includes(computedRole(el));
   return (
     el.getAttribute('aria-label')?.trim() ||
-    (el.textContent?.trim() ?? '') ||
+    (!field ? el.textContent?.trim() : '') ||
     el.getAttribute('placeholder')?.trim() ||
+    el.getAttribute('data-placeholder')?.trim() ||
     el.getAttribute('alt')?.trim() ||
     el.getAttribute('title')?.trim() ||
-    el.getAttribute('value')?.trim() ||
+    (!field ? el.getAttribute('value')?.trim() : '') ||
     ''
   );
 }
@@ -500,6 +522,7 @@ function isVisible(el: Element): boolean {
  * a shadow boundary, but the cached handle can.
  */
 const elCache = new Map<number, Element>();
+let nextElementId = 0;
 
 function collectDeep(root: Document | ShadowRoot, into: Element[], depth: number): void {
   if (depth > 6 || into.length >= 600) return;
@@ -513,11 +536,11 @@ function collectDeep(root: Document | ShadowRoot, into: Element[], depth: number
   });
 }
 
-/** Cached handle first (shadow-safe), selector fallback, dead handles rejected. */
+/** IDs identify the exact observed handle; a replacement must be re-observed. */
 function resolveEl(id: number | undefined, selector: string): HTMLElement | null {
   if (id !== undefined) {
     const cached = elCache.get(id);
-    if (cached?.isConnected) return cached as HTMLElement;
+    return cached?.isConnected ? (cached as HTMLElement) : null;
   }
   return document.querySelector(selector) as HTMLElement | null;
 }
@@ -536,39 +559,86 @@ async function observe(): Promise<Candidate[]> {
   const els = raw.filter((el) => {
     if ((el as HTMLElement).closest(`#${HUD_ID}`)) return false;
     if (!ACTIONABLE_ROLES.has(computedRole(el))) return false;
-    if ((el as HTMLElement).hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true')
-      return false;
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
     return isVisible(el);
   });
 
   return els.slice(0, 200).map((el, i) => {
-    elCache.set(i, el);
+    const id = nextElementId++;
+    elCache.set(id, el);
     try {
-      (el as HTMLElement).setAttribute('data-hf-id', String(i));
+      (el as HTMLElement).setAttribute('data-hf-id', String(id));
     } catch {
       /* some shadow hosts reject attributes — cache still holds the handle */
     }
     const role = computedRole(el);
     const isFill = role === 'textbox' || role === 'searchbox' || role === 'combobox';
-    const live =
-      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
-        ? (el as HTMLInputElement).value?.trim()
-        : (el as HTMLElement).isContentEditable
-          ? ((el as HTMLElement).textContent?.trim() ?? '')
-          : '';
-    const name = (live || accessibleName(el)).replace(/\s+/g, ' ').slice(0, 80) || role;
+    const sensitive = el instanceof HTMLInputElement && el.type === 'password';
+    const name = accessibleName(el).replace(/\s+/g, ' ').slice(0, 80) || role;
     return {
-      id: i,
+      id,
       description: `${role} "${name}"`,
-      selector: `[data-hf-id="${i}"]`,
+      selector: `[data-hf-id="${id}"]`,
       method: isFill ? 'fill' : 'click',
       role,
+      name,
+      order: i,
+      value: isFill
+        ? sensitive
+          ? '[redacted]'
+          : fieldValue(el as HTMLElement).slice(0, 120)
+        : undefined,
+      sensitive: sensitive || undefined,
+      href: el instanceof HTMLAnchorElement ? el.href : undefined,
+      checked:
+        el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)
+          ? el.checked
+          : el.hasAttribute('aria-checked')
+            ? el.getAttribute('aria-checked') === 'true'
+            : undefined,
+      selected: el.hasAttribute('aria-selected')
+        ? el.getAttribute('aria-selected') === 'true'
+        : undefined,
+      options:
+        el instanceof HTMLSelectElement
+          ? Array.from(el.options)
+              .filter((o) => !o.matches(':disabled'))
+              .slice(0, 20)
+              .map((o) => ({ label: o.label, value: o.value }))
+          : undefined,
     };
   });
 }
 
-async function scrollPage(): Promise<void> {
+function pageContext(): { headings: string[]; messages: string[] } {
+  const texts = (selector: string): string[] =>
+    Array.from(document.querySelectorAll(selector))
+      .filter((el) => !(el as HTMLElement).closest(`#${HUD_ID}`) && isVisible(el))
+      .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160))
+      .filter(Boolean)
+      .slice(0, 8);
+  const invalid = Array.from(document.querySelectorAll('input, select, textarea'))
+    .filter(
+      (el) =>
+        isVisible(el) &&
+        (el as HTMLInputElement).willValidate &&
+        !(el as HTMLInputElement).validity.valid,
+    )
+    .map((el) => `${accessibleName(el) || 'Field'}: ${(el as HTMLInputElement).validationMessage}`)
+    .slice(0, 4);
+  return {
+    headings: texts('h1, h2, [role="heading"]'),
+    messages: [
+      ...texts('[role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"]'),
+      ...invalid,
+    ],
+  };
+}
+
+async function scrollPage(): Promise<ToolReceipt> {
+  const before = window.scrollY;
   window.scrollBy({ top: window.innerHeight * 0.8, behavior: 'instant' as ScrollBehavior });
+  return { ok: true, tool: 'scroll', changed: window.scrollY !== before };
 }
 
 let lastHl: Element | null = null;
@@ -588,51 +658,183 @@ async function highlight(selector: string, id?: number): Promise<void> {
   }
 }
 
-async function act(candidate: Candidate, value?: string): Promise<void> {
-  const el = resolveEl(candidate.id, candidate.selector);
-  if (!el) throw new Error(`target disappeared: ${candidate.description}`);
-  const needsFill = value !== undefined || candidate.method === 'fill';
-  if (needsFill) {
-    const text = value ?? '';
-    const tgt = el as HTMLElement;
-    // click first (expands collapsed editors), then focus — like a human
-    if (!(el instanceof HTMLSelectElement)) {
-      try {
-        tgt.click();
-      } catch {
-        /* collapsed or covered — focus below still works */
-      }
-    }
-    tgt.focus?.();
-    if (tgt.isContentEditable) {
-      // rich editors (YouTube comments): execCommand registers as real typing,
-      // textContent assignment is often ignored by the editor framework
-      let done = false;
-      try {
-        const sel = window.getSelection();
-        sel?.selectAllChildren(tgt);
-        done = document.execCommand('insertText', false, text);
-      } catch {
-        done = false;
-      }
-      if (!done) tgt.textContent = text;
-      tgt.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
-      tgt.dispatchEvent(new Event('change', { bubbles: true }));
-    } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-      el.value = text;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    } else if (el instanceof HTMLSelectElement) {
-      el.value = text;
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    } else {
-      el.textContent = text;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-  } else {
-    (el as HTMLElement).click();
+function fieldValue(el: HTMLElement): string {
+  if (
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLTextAreaElement ||
+    el instanceof HTMLSelectElement
+  )
+    return el.value;
+  return el.isContentEditable ? (el.textContent ?? '') : '';
+}
+
+function actionableTarget(id: number | undefined, selector: string): HTMLElement {
+  const el = resolveEl(id, selector);
+  if (!el) throw new Error('Target disappeared; observe again');
+  if (!isVisible(el) || el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true')
+    throw new Error('Target is hidden or disabled; observe again');
+  return el;
+}
+
+async function act(
+  candidate: Candidate,
+  tool: 'click' | 'fill',
+  value?: string,
+): Promise<ToolReceipt> {
+  const el = actionableTarget(candidate.id, candidate.selector);
+  if (tool !== 'click' && tool !== 'fill')
+    throw new Error('Action needs an explicit click or fill tool');
+  if (tool === 'click') {
+    el.click();
+    setTimeout(() => el.classList.remove(HIGHLIGHT_CLASS), 300);
+    return {
+      ok: true,
+      tool,
+      targetId: candidate.id,
+      checked:
+        el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)
+          ? el.checked
+          : undefined,
+      selected: el.hasAttribute('aria-selected')
+        ? el.getAttribute('aria-selected') === 'true'
+        : undefined,
+    };
   }
+  if (typeof value !== 'string') throw new Error('Fill needs a value');
+  if (el.hasAttribute('readonly') || el.getAttribute('aria-readonly') === 'true')
+    throw new Error('Field is read-only');
+  if (!(
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLTextAreaElement ||
+    el instanceof HTMLSelectElement ||
+    el.isContentEditable
+  ))
+    throw new Error('Target cannot be filled; choose a textbox or select');
+  if (
+    el instanceof HTMLInputElement &&
+    !['text', 'search', 'email', 'password', 'tel', 'url', 'number'].includes(el.type)
+  )
+    throw new Error('Target is not a text input');
+  let expected = value;
+  el.focus();
+  if (el.isContentEditable) {
+    // rich editors (YouTube comments): execCommand registers as real typing,
+    // textContent assignment is often ignored by the editor framework
+    let done = false;
+    try {
+      const sel = window.getSelection();
+      sel?.selectAllChildren(el);
+      done = document.execCommand('insertText', false, value);
+    } catch {
+      done = false;
+    }
+    if (!done) el.textContent = value;
+    el.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        composed: true,
+        data: value,
+        inputType: 'insertText',
+      }),
+    );
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    // Bypass framework-installed instance setters so its change tracker sees input.
+    const proto =
+      el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  } else if (el instanceof HTMLSelectElement) {
+    const options = Array.from(el.options).filter(
+      (o) =>
+        !o.disabled &&
+        !(o.parentElement instanceof HTMLOptGroupElement && o.parentElement.disabled),
+    );
+    const exact = options.filter((o) => o.value === value);
+    const matches = exact.length
+      ? exact
+      : options.filter((o) => o.label.trim().toLowerCase() === value.trim().toLowerCase());
+    if (matches.length !== 1)
+      throw new Error('Select option is missing or ambiguous; use a listed option value');
+    expected = matches[0].value;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, expected);
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  if (!el.isConnected || fieldValue(el) !== expected)
+    throw new Error('Requested value did not stick; observe again');
   setTimeout(() => el.classList.remove(HIGHLIGHT_CLASS), 300);
+  return { ok: true, tool, targetId: candidate.id, valueMatches: true };
+}
+
+async function pressEnter(selector: string, id?: number): Promise<ToolReceipt> {
+  const el = actionableTarget(id, selector);
+  const form = (el as HTMLInputElement).form ?? el.closest('form');
+  el.focus();
+  let submitted = false;
+  let handled = false;
+  let changed = false;
+  let validation = '';
+  const beforeUrl = location.href;
+  const onSubmit = () => {
+    submitted = true;
+  };
+  const onInvalid = (e: Event) => {
+    validation = (e.target as HTMLInputElement).validationMessage;
+  };
+  const observer = new MutationObserver((records) => {
+    if (
+      records.some((record) => {
+        const node = record.target instanceof Element ? record.target : record.target.parentElement;
+        return node && !node.closest(`#${HUD_ID}`) && (!form || form.contains(node));
+      })
+    )
+      changed = true;
+  });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  form?.addEventListener('submit', onSubmit, true);
+  form?.addEventListener('invalid', onInvalid, true);
+  try {
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      if (type === 'keypress' && (submitted || handled)) continue;
+      const event = new KeyboardEvent(type, {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+      });
+      if (!el.dispatchEvent(event)) handled = true;
+    }
+    // Give application handlers a turn before using native form submission.
+    await new Promise((r) => setTimeout(r, 50));
+    if (form && !submitted && !handled && !changed && location.href === beforeUrl) {
+      const isSubmitter = (node: Element): boolean =>
+        (node instanceof HTMLButtonElement || node instanceof HTMLInputElement) &&
+        node.type === 'submit' &&
+        !node.disabled;
+      const submitter = isSubmitter(el) ? el : Array.from(form.elements).find(isSubmitter);
+      HTMLFormElement.prototype.requestSubmit.call(form, submitter as HTMLElement | undefined);
+      if (validation) throw new Error(`Form validation blocked submission: ${validation}`);
+      if (!submitted) throw new Error('Form did not submit; observe validation messages');
+    }
+    if (!submitted && !handled && !changed && location.href === beforeUrl)
+      throw new Error('Enter had no observable effect; try the submit button');
+    return {
+      ok: true,
+      tool: 'pressEnter',
+      targetId: id,
+      submission: submitted ? 'form' : 'keyboard',
+    };
+  } finally {
+    observer.disconnect();
+    form?.removeEventListener('submit', onSubmit, true);
+    form?.removeEventListener('invalid', onInvalid, true);
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -640,23 +842,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     try {
       if (msg.type === 'observe') {
         const candidates = await observe();
-        sendResponse({ candidates });
+        sendResponse({ candidates, context: pageContext() });
       } else if (msg.type === 'scroll') {
-        await scrollPage();
-        sendResponse({ ok: true, y: window.scrollY });
+        sendResponse(await scrollPage());
       } else if (msg.type === 'highlight') {
         await highlight(msg.selector, msg.id);
         sendResponse({ ok: true });
       } else if (msg.type === 'act') {
-        await act(msg.candidate, msg.value);
-        sendResponse({ ok: true });
+        sendResponse(await act(msg.candidate, msg.tool, msg.value));
       } else if (msg.type === 'readValue') {
-        const el = resolveEl(msg.id, msg.selector);
-        const v =
-          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
-            ? el.value
-            : ((el as HTMLElement | null)?.textContent ?? '');
-        sendResponse({ ok: true, value: (v ?? '').trim() });
+        const el = actionableTarget(msg.id, msg.selector);
+        sendResponse({
+          ok: true,
+          value:
+            el instanceof HTMLInputElement && el.type === 'password'
+              ? '[redacted]'
+              : fieldValue(el),
+        });
       } else if (msg.type === 'playerQuality') {
         const player = document.getElementById('movie_player') as unknown as {
           getAvailableQualityLevels?: () => string[];
@@ -679,23 +881,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           sendResponse({ ok: true, level: pick });
         }
       } else if (msg.type === 'pressEnter') {
-        const el = resolveEl(msg.id, msg.selector);
-        if (el) {
-          (el as HTMLElement).focus?.();
-          for (const t of ['keydown', 'keypress', 'keyup']) {
-            el.dispatchEvent(
-              new KeyboardEvent(t, {
-                bubbles: true,
-                cancelable: true,
-                key: 'Enter',
-                code: 'Enter',
-                keyCode: 13,
-                which: 13,
-              } as KeyboardEventInit),
-            );
-          }
-        }
-        sendResponse({ ok: !!el });
+        sendResponse(await pressEnter(msg.selector, msg.id));
       } else if (msg.type === 'hud') {
         const u = msg.update;
         const st = document.getElementById('hf-status');
@@ -714,7 +900,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // after the first command and "tap to speak" becomes "tap to stop".
         const terminal =
           u.verification !== undefined ||
-          /verified|failed|interrupted|stopped|\bdone\b/i.test(u.status || '');
+          /verified|blocked|failed|interrupted|stopped|\bdone\b/i.test(u.status || '');
         const working =
           u.working ??
           (terminal

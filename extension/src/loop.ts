@@ -9,12 +9,13 @@ import {
   getTabMeta,
   highlightTab,
   navigateTab,
-  observeTab,
+  observePage,
   pressEnterKey,
-  readLiveValue,
   scrollOnce,
   setPlayerQuality,
   type Candidate,
+  type PageContext,
+  type ToolReceipt,
 } from './tools.js';
 import { updateHud } from './hud.js';
 import { ACTOR_SYSTEM, extractJson, validateStep, type NormStep } from './prompts.js';
@@ -31,7 +32,11 @@ const MAX_ACT_FAILURES = 2;
 const fmt = (ms: number): string => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
 
 /** Per-task verdict: the chain stops at the first task that is not ok. */
-export type TaskResult = { ok: boolean; note: string };
+export type TaskResult = {
+  ok: boolean;
+  outcome: 'success' | 'blocked' | 'failed';
+  note: string;
+};
 
 /** A timeout that really aborts the request — no orphan streams, plus user abort. */
 function stepSignal(user: AbortSignal, ms: number): AbortSignal {
@@ -137,11 +142,13 @@ function searchQueryOf(url: string): string | null {
  * stale or unrelated query string can never fake a success.
  */
 function localVerify(goal: string, url: string, startUrl: string, acted: boolean): string | null {
-  if (!url || !acted) return null;
+  if (!url || !acted || url === startUrl) return null;
   const q = searchQueryOf(url);
   if (q && /search|look up|google/i.test(goal)) {
-    const words = wordsOf(goal).filter((w) => w !== 'search');
-    if (words.some((w) => q.toLowerCase().includes(w))) {
+    const query = goal
+      .trim()
+      .replace(/^(?:please\s+)?(?:search(?:\s+for)?|look\s+up|google)\s+/i, '');
+    if (query !== goal.trim() && normalizeEvidence(q) === normalizeEvidence(query)) {
       return `results for "${q}" — verified by the results URL`;
     }
     return null;
@@ -166,6 +173,8 @@ async function modelStep(
   url: string,
   title: string,
   history: string[],
+  evidence: string[],
+  context: PageContext,
   lastError: string,
   shown: Candidate[],
   tabId: number,
@@ -174,11 +183,21 @@ async function modelStep(
   const user =
     `Goal: "${goal}"\nPage: ${title} <${url}>\n` +
     `History:\n${history.length ? history.map((h) => `- ${h}`).join('\n') : '(none yet)'}\n` +
+    `Confirmed values/page changes: ${JSON.stringify(evidence)}\n` +
+    `Page headings/messages: ${JSON.stringify(context)}\n` +
     (lastError ? `Last error: ${lastError}\n` : '') +
     `Controls (best first):\n${JSON.stringify(
-      shown.map((c) => ({ id: c.id, description: c.description, method: c.method })),
-      null,
-      2,
+      shown.map((c) => ({
+        id: c.id,
+        role: c.role,
+        name: c.name ?? c.description,
+        order: c.order,
+        value: c.value,
+        href: c.href,
+        checked: c.checked,
+        selected: c.selected,
+        options: c.options,
+      })),
     )}`;
   let last = 0;
   const onDelta = (delta: string) => {
@@ -248,7 +267,12 @@ function matchQualityGoal(goal: string): { matched: boolean; pixels: number | nu
 }
 
 /** No-key degraded mode: one crude act, then done. A rule, not intelligence. */
-async function fallbackStep(goal: string, tabId: number, shortlist: Candidate[]): Promise<void> {
+async function fallbackStep(
+  goal: string,
+  tabId: number,
+  shortlist: Candidate[],
+  signal: AbortSignal,
+): Promise<void> {
   const top = shortlist[0];
   await highlightTab(tabId, top.selector, top.id).catch(() => {});
   let value: string | undefined;
@@ -256,14 +280,49 @@ async function fallbackStep(goal: string, tabId: number, shortlist: Candidate[])
     const m = goal.match(/ with (.+)$/i);
     value = m ? m[1].trim().replace(/[.?!'"]+$/, '') : undefined;
   }
-  await actOn(tabId, top, value);
+  throwIfAborted(signal);
+  if (top.method === 'fill' && value === undefined)
+    throw new Error('Basic mode needs an explicit "fill field with value" command');
+  await actOn(tabId, top, top.method === 'fill' ? 'fill' : 'click', value);
   await updateHud(tabId, {
     verification: `basic mode: acted on ${top.description} — set a key for smart mode`,
-    status: 'Done',
+    status: 'Unverified',
     thinking: false,
     showStop: false,
     working: false,
   });
+}
+
+function normalizeEvidence(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function completionEvidenceMatches(
+  quote: string,
+  meta: { url: string; title: string },
+  candidates: Candidate[],
+  context: PageContext,
+  evidence: string[],
+): boolean {
+  const sources = [
+    meta.url,
+    meta.title,
+    ...context.headings,
+    ...context.messages,
+    ...evidence,
+    ...candidates
+      .filter((c) => !c.sensitive)
+      .map((c) =>
+        JSON.stringify({
+          name: c.name ?? c.description,
+          value: c.value,
+          checked: c.checked,
+          selected: c.selected,
+        }),
+      ),
+  ];
+  const wanted = normalizeEvidence(quote);
+  return !!wanted && sources.some((s) => normalizeEvidence(s).includes(wanted));
 }
 
 async function execAction(
@@ -275,10 +334,11 @@ async function execAction(
   evidence: string[],
   tag: string,
 ): Promise<void> {
+  throwIfAborted(signal);
   const action = step.action!;
   if (action.tool === 'scroll') {
-    await scrollOnce(tabId);
-    history.push('scrolled for more controls');
+    const result = await scrollOnce(tabId);
+    history.push(`scroll: ${JSON.stringify(result)}`);
     await updateHud(tabId, {
       status: `${tag}Observing...`,
       thought: 'looking further…',
@@ -309,29 +369,30 @@ async function execAction(
   await highlightTab(tabId, target.selector, target.id).catch(() => {}); // cosmetic — never fatal
   throwIfAborted(signal);
   if (action.tool === 'click') {
-    await actOn(tabId, target);
-    history.push(`clicked ${target.description}`);
+    const result = await actOn(tabId, target, 'click');
+    history.push(
+      `click ${target.description}: ${JSON.stringify({ ...result, targetId: action.index })} (interaction dispatched, check page outcome)`,
+    );
     return;
   }
   if (action.tool === 'fill') {
-    await actOn(tabId, target, action.value);
-    // evidence, not trust: read back what the field actually holds
-    const live = await readLiveValue(tabId, target.id, target.selector).catch(() => '');
-    const want = action.value.trim().toLowerCase();
-    const got = live.toLowerCase();
-    const stuck = !!want && (got.includes(want) || (got.length >= 4 && want.startsWith(got)));
-    if (!stuck)
-      throw new Error(
-        `"${action.value}" did not stick in ${target.description} (saw "${live.slice(0, 40)}")`,
-      );
-    history.push(`filled ${target.description} with "${action.value}"`);
-    evidence.push(`"${action.value}" stuck in ${target.description}`);
+    const result = await actOn(tabId, target, 'fill', action.value);
+    if (!result.valueMatches) throw new Error('Fill was not confirmed by the page');
+    history.push(
+      `fill ${target.description}: ${JSON.stringify({ ...result, targetId: action.index })}`,
+    );
+    evidence.push(
+      target.sensitive
+        ? `${target.description}: value confirmed (redacted)`
+        : `${target.description}: requested value "${action.value}" confirmed`,
+    );
     return;
   }
   // pressEnter — same highlight+status-first treatment as every other act
-  const ok = await pressEnterKey(tabId, target.selector, target.id);
-  if (!ok) throw new Error(`submit target gone: ${target.description}`);
-  history.push(`submitted ${target.description}`);
+  const result: ToolReceipt = await pressEnterKey(tabId, target.selector, target.id);
+  history.push(
+    `pressEnter ${target.description}: ${JSON.stringify({ ...result, targetId: action.index })} (check page outcome)`,
+  );
 }
 
 export async function runGoal(
@@ -339,6 +400,7 @@ export async function runGoal(
   tabId: number,
   signal: AbortSignal,
 ): Promise<TaskResult> {
+  throwIfAborted(signal);
   const smart = await hasLLM().catch(() => false);
   const startMeta = await getTabMeta(tabId).catch(() => ({ url: '', title: '' }));
   const startUrl = startMeta.url;
@@ -346,7 +408,7 @@ export async function runGoal(
   const evidence: string[] = [];
   // pure "open X" goals skip the model entirely — deterministic, instant
   const opened = await tryDirectOpen(goal, tabId, signal);
-  if (opened) return { ok: true, note: `opened ${opened}` };
+  if (opened) return { ok: true, outcome: 'success', note: `opened ${opened}` };
   // "set quality…" talks to the video player directly — no menu maze
   const q = matchQualityGoal(goal);
   if (q.matched) {
@@ -369,7 +431,7 @@ export async function runGoal(
         showStop: false,
         working: false,
       });
-      return { ok: true, note };
+      return { ok: true, outcome: 'success', note };
     } catch {
       // no player here (yet) — fall through to the loop's menu route
     }
@@ -402,7 +464,7 @@ export async function runGoal(
         showStop: false,
         working: false,
       });
-      return { ok: true, note: verified };
+      return { ok: true, outcome: 'success', note: verified };
     }
 
     await updateHud(tabId, {
@@ -414,9 +476,8 @@ export async function runGoal(
     });
 
     const tScan = Date.now();
-    const candidates = await observeTab(tabId);
+    const { candidates, context } = await observePage(tabId);
     const scanMs = Date.now() - tScan;
-    if (!candidates.length) throw new Error('no candidates observed');
     const { ranked } = rankForGoal(goal, candidates);
     const shortlist = ranked.slice(0, SHORTLIST);
     const shown = shortlist.map((c, i) => ({ ...c, id: i }));
@@ -428,10 +489,12 @@ export async function runGoal(
     });
 
     if (!smart) {
-      await fallbackStep(goal, tabId, shortlist);
+      if (!shortlist.length) throw new Error('no candidates observed');
+      await fallbackStep(goal, tabId, shortlist, signal);
       return {
-        ok: true,
-        note: `acted on ${shortlist[0]?.description ?? 'top control'} (basic mode)`,
+        ok: false,
+        outcome: 'failed',
+        note: `basic action dispatched on ${shortlist[0]?.description ?? 'top control'}; goal not verified`,
       };
     }
 
@@ -447,6 +510,8 @@ export async function runGoal(
         meta.url,
         meta.title,
         history,
+        evidence,
+        context,
         lastError,
         shown,
         tabId,
@@ -457,26 +522,37 @@ export async function runGoal(
         raw === null
           ? { ok: false as const, error: 'reply was not valid JSON — output only the JSON object' }
           : validateStep(raw, shown.length);
-      if (v.ok) {
+      if (
+        v.ok &&
+        v.step.done &&
+        v.step.outcome === 'success' &&
+        !completionEvidenceMatches(v.step.evidence ?? '', meta, candidates, context, evidence)
+      ) {
+        lastError =
+          'success evidence was not found on the page; quote an actual observed result or continue acting';
+      } else if (v.ok) {
         decided = v.step;
         break;
+      } else {
+        lastError = v.error;
       }
-      lastError = v.error;
-      if (++invalid > 2) throw new Error(`model gave invalid actions (${v.error})`);
-      await updateHud(tabId, { thought: `correcting: ${v.error}`, thinking: true });
+      if (++invalid > 2) throw new Error(`model gave invalid actions (${lastError})`);
+      await updateHud(tabId, { thought: `correcting: ${lastError}`, thinking: true });
     }
 
     if (decided.done) {
+      const outcome = decided.outcome!;
+      const success = outcome === 'success';
       const receipt = `${history.join(' → ')}${evidence.length ? ` · proven: ${evidence.join('; ')}` : ''} · ${fmt(thinkMs)} to decide`;
       await updateHud(tabId, {
-        verification: `✓ ${decided.reason ?? 'done'}`,
-        status: step > 0 ? `${tag}Verified` : 'Verified',
+        verification: `${success ? '✓' : outcome === 'blocked' ? 'Blocked:' : 'Failed:'} ${decided.reason}`,
+        status: success ? 'Verified' : outcome === 'blocked' ? 'Blocked' : 'Failed',
         thought: history.length || evidence.length ? receipt : (decided.reason ?? 'done'),
         thinking: false,
         showStop: false,
         working: false,
       });
-      return { ok: true, note: decided.reason ?? 'done' };
+      return { ok: success, outcome, note: decided.reason! };
     }
 
     lastError = '';
@@ -501,7 +577,7 @@ export async function runGoal(
   }
 
   await updateHud(tabId, {
-    status: 'Done',
+    status: 'Failed',
     verification: `stopped after ${MAX_STEPS} steps`,
     thought: history.join(' → '),
     thinking: false,
@@ -510,6 +586,7 @@ export async function runGoal(
   });
   return {
     ok: false,
+    outcome: 'failed',
     note: `stopped after ${MAX_STEPS} steps: ${history.join(' → ') || 'no action taken'}`,
   };
 }
@@ -554,9 +631,10 @@ export async function runChain(goal: string, tabId: number, signal: AbortSignal)
       return;
     }
     if (!r.ok) {
+      const status = r.outcome === 'blocked' ? 'Blocked' : 'Failed';
       await updateHud(tabId, {
-        status: 'Failed',
-        verification: `Failed at task ${i + 1}/${tasks.length} ("${sub}"): ${r.note}`,
+        status,
+        verification: `${status} at task ${i + 1}/${tasks.length} ("${sub}"): ${r.note}`,
         thought: 'stopped — later tasks skipped',
         thinking: false,
         showStop: false,

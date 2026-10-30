@@ -11,6 +11,13 @@ npm install
 npm run dev
 ```
 
+The server uses the project's `.env` port (default `3000`). If that port is busy,
+it tries nearby ports and prints the actual URL. To choose a port explicitly:
+
+```bash
+HANDSFREE_PORT=4000 npm run dev
+```
+
 ## Scripts
 
 - `npm run dev` — start server with watch
