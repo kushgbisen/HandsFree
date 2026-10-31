@@ -5,6 +5,13 @@ import { chromium } from 'playwright';
 import { actOn, navigateTab } from '../extension/src/tools.js';
 import { runChain, runGoal } from '../extension/src/loop.js';
 import { validateStep } from '../extension/src/prompts.js';
+import {
+  callLLM,
+  getConfig,
+  streamLLM,
+  transcribeAudio,
+  validateKey,
+} from '../extension/src/llm.js';
 
 let browser;
 const originalChrome = globalThis.chrome;
@@ -429,4 +436,152 @@ test('a two-decision model completes a real search form using the harness', asyn
   assert.equal(prompts.length, 2);
   assert.equal(new URL(page.url()).searchParams.get('q'), 'cats');
   assert.match(hud.at(-1).status, /Verified$/);
+});
+
+test('extension routes every OpenAI-compatible provider to its selected endpoint', async () => {
+  for (const [provider, baseUrl, modelName] of [
+    ['openrouter', 'https://openrouter.ai/api/v1', 'google/gemini-2.0-flash-exp:free'],
+    ['deepseek', 'https://api.deepseek.com', 'deepseek-chat'],
+    ['openai', 'https://api.openai.com/v1', 'gpt-4o-mini'],
+    ['unbiased', 'https://api.unbiased.ai/v1', 'pareto'],
+    ['generic', 'https://compat.handsfree.test/v1', 'gpt-4o-mini'],
+  ]) {
+    globalThis.chrome = {
+      storage: {
+        local: {
+          get: async () => ({
+            provider,
+            apiKey: 'stale-generic-key',
+            [`${provider}Key`]: 'fixture-provider-key',
+            aistudioKey: 'fixture-voice-key',
+            ...(provider === 'generic' ? { baseUrl } : {}),
+          }),
+        },
+      },
+    };
+    const config = await getConfig();
+    assert.equal(config.provider, provider);
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, `${baseUrl}/chat/completions`);
+      assert.equal(init.headers.Authorization, 'Bearer fixture-provider-key');
+      assert.equal(JSON.parse(init.body).model, modelName);
+      return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+    };
+    assert.equal(await callLLM('system', 'user'), '{"ok":true}');
+  }
+});
+
+test('Pareto streaming decodes OpenAI deltas and key validation never probes /models', async () => {
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async () => ({
+          provider: 'unbiased',
+          apiKey: 'fixture-pareto-key',
+          model: 'wrong-model',
+        }),
+      },
+    },
+  };
+  const updates = [];
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'https://api.unbiased.ai/v1/chat/completions');
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, 'pareto');
+    if (body.stream) {
+      const chunks = ['{"ok":', 'true}'].map(
+        (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
+      );
+      return new Response(chunks.join('') + 'data: [DONE]\n\n');
+    }
+    assert.equal(body.max_tokens, 32);
+    return Response.json({ choices: [{ message: { content: 'OK' } }] });
+  };
+  assert.equal(await streamLLM('system', 'user', (text) => updates.push(text)), '{"ok":true}');
+  assert.deepEqual(updates, ['{"ok":', '{"ok":true}']);
+  await validateKey();
+});
+
+test('Pareto voice uses only the separately saved Gemini credential', async () => {
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async () => ({
+          provider: 'unbiased',
+          apiKey: 'fixture-pareto-key',
+          aistudioKey: 'fixture-voice-key',
+          aistudioModel: 'gemini-2.5-flash',
+        }),
+      },
+    },
+  };
+  globalThis.fetch = async (url, init) => {
+    assert.ok(
+      url.startsWith('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:'),
+    );
+    assert.ok(!url.includes('fixture-pareto-key'));
+    assert.ok(!JSON.stringify(init).includes('fixture-pareto-key'));
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'open wikipedia' }] } }] });
+  };
+  assert.equal(await transcribeAudio('AA==', 'audio/webm'), 'open wikipedia');
+  globalThis.chrome.storage.local.get = async () => ({
+    provider: 'unbiased',
+    apiKey: 'fixture-pareto-key',
+  });
+  globalThis.fetch = async () => assert.fail('Pareto must not be called for unsupported audio');
+  await assert.rejects(transcribeAudio('AA==', 'audio/webm'), /separate Gemini key/);
+});
+
+test('the popup tests and saves Pareto without overwriting the existing Gemini voice key', async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.addInitScript(() => {
+    const data = {
+      provider: 'aistudio',
+      apiKey: 'fixture-voice-key',
+      aistudioKey: 'fixture-voice-key',
+      AISTUDIO_API_KEY: 'fixture-voice-key',
+    };
+    window.chrome = {
+      storage: {
+        local: {
+          get: async () => ({ ...data }),
+          set: async (values) => {
+            Object.assign(data, values);
+            window.hfSavedConfig = { ...data };
+          },
+        },
+      },
+    };
+    window.close = () => {};
+  });
+  await page.route('https://handsfree.test/src/**', (route) =>
+    route.fulfill({
+      path: fileURLToPath(
+        new URL(`../extension${new URL(route.request().url()).pathname}`, import.meta.url),
+      ),
+    }),
+  );
+  await page.route('https://api.unbiased.ai/**', (route) => {
+    assert.equal(route.request().url(), 'https://api.unbiased.ai/v1/chat/completions');
+    assert.equal(route.request().postDataJSON().model, 'pareto');
+    return route.fulfill({ json: { choices: [{ message: { content: 'OK' } }] } });
+  });
+  await page.goto('https://handsfree.test/src/popup.html');
+  await page.waitForFunction(() => document.getElementById('model').value.length > 0);
+  await page.locator('#provider').selectOption('unbiased');
+  assert.equal(await page.locator('#model').inputValue(), 'pareto');
+  assert.equal(await page.locator('#model').getAttribute('readonly'), '');
+  await page.locator('#key').fill('fixture-pareto-key');
+  await page.locator('#test').click();
+  await page.waitForFunction(() =>
+    document.getElementById('status').textContent.includes('Key works'),
+  );
+  await page.locator('#save').click();
+  const saved = await page.evaluate(() => window.hfSavedConfig);
+  assert.equal(saved.provider, 'unbiased');
+  assert.equal(saved.model, 'pareto');
+  assert.equal(saved.unbiasedKey, 'fixture-pareto-key');
+  assert.equal(saved.aistudioKey, 'fixture-voice-key');
+  assert.equal(saved.AISTUDIO_API_KEY, 'fixture-voice-key');
 });

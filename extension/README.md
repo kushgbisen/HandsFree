@@ -4,7 +4,20 @@
 
 **Fix #2 — Persistent orb:** `manifest.json` uses `host_permissions: ["<all_urls>"]` + `content_scripts: [{matches: ["<all_urls>"], js: ["src/content.js"]}]`, not `activeTab` alone. Orb is there on load, no toolbar click needed.
 
-**Stage:** `dev` Node prototype stays frozen for demo; this `extension/` is the post-deadline track. Load unpacked in `chrome://extensions` to test in your normal tab — no `npm run dev`, no separate Playwright window.
+**Run mode:** Load unpacked in `chrome://extensions` to use this extension in your normal tab. The localhost server (`npm run dev`) provides a separate Playwright goal runner with local DOM observation, combined fill-and-submit, and live execution timings.
+
+## Unbiased AI / Pareto
+
+After rebuilding, reload HandsFree in `chrome://extensions` and refresh your tabs.
+Open the toolbar popup, select **Unbiased AI — Pareto**, paste your key, click
+**Test**, then **Save**. The model is fixed to `pareto`; both streaming and regular
+chat use `https://api.unbiased.ai/v1/chat/completions`. The Test button makes a
+small completion request because Unbiased has no `/v1/models` endpoint.
+
+Extension settings live in `chrome.storage.local`, separately from the localhost
+server's `.env`. Pareto handles text/browser planning. Voice transcription uses
+your separately saved Gemini key: save a Google AI Studio key first if needed,
+then switch to Unbiased. Saving Pareto does not overwrite that Gemini key.
 
 ## Reliable tool contract
 

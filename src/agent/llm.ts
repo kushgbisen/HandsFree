@@ -1,13 +1,11 @@
-import OpenAI from 'openai';
-import { GoogleGenerativeAI } from '@google/generative-ai';
-
-type Provider = 'openrouter' | 'aistudio' | 'deepseek' | 'openai' | 'generic';
+type Provider = 'openrouter' | 'aistudio' | 'deepseek' | 'openai' | 'unbiased' | 'generic';
 
 type LLMConfig =
   | { provider: 'openrouter'; apiKey: string; model: string; baseUrl: string }
   | { provider: 'aistudio'; apiKey: string; model: string }
   | { provider: 'deepseek'; apiKey: string; model: string; baseUrl: string }
   | { provider: 'openai'; apiKey: string; model: string; baseUrl: string }
+  | { provider: 'unbiased'; apiKey: string; model: string; baseUrl: string }
   | { provider: 'generic'; apiKey: string; model: string; baseUrl: string };
 
 function getConfig(): LLMConfig | null {
@@ -15,10 +13,11 @@ function getConfig(): LLMConfig | null {
 
   // helper to pick first available key
   const aistudioKey =
-    process.env.AISTUDIO_API_KEY ?? process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY;
+    process.env.AISTUDIO_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
   const openrouterKey = process.env.OPENROUTER_API_KEY;
   const deepseekKey = process.env.DEEPSEEK_API_KEY;
   const openaiKey = process.env.OPENAI_API_KEY;
+  const unbiasedKey = process.env.UNBIASED_API_KEY;
   const genericKey = process.env.LLM_API_KEY;
 
   if (explicit) {
@@ -54,6 +53,14 @@ function getConfig(): LLMConfig | null {
           model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
           baseUrl: 'https://api.openai.com/v1',
         };
+      case 'unbiased':
+        if (!unbiasedKey) return null;
+        return {
+          provider: 'unbiased',
+          apiKey: unbiasedKey,
+          model: 'pareto',
+          baseUrl: 'https://api.unbiased.ai/v1',
+        };
       case 'generic':
         if (!genericKey || !process.env.LLM_BASE_URL) return null;
         return {
@@ -65,7 +72,7 @@ function getConfig(): LLMConfig | null {
     }
   }
 
-  // auto-detect priority: openrouter > aistudio > deepseek > openai > generic
+  // auto-detect priority: openrouter > aistudio > deepseek > openai > unbiased > generic
   if (openrouterKey) {
     return {
       provider: 'openrouter',
@@ -97,6 +104,14 @@ function getConfig(): LLMConfig | null {
       baseUrl: 'https://api.openai.com/v1',
     };
   }
+  if (unbiasedKey) {
+    return {
+      provider: 'unbiased',
+      apiKey: unbiasedKey,
+      model: 'pareto',
+      baseUrl: 'https://api.unbiased.ai/v1',
+    };
+  }
   if (genericKey && process.env.LLM_BASE_URL) {
     return {
       provider: 'generic',
@@ -119,69 +134,82 @@ export function getLLMInfo(): string {
 }
 
 /**
- * Unified LLM call — works with OpenRouter, AI Studio (Gemini), DeepSeek, OpenAI.
+ * Unified LLM call — Gemini and OpenAI-compatible providers, including Unbiased Pareto.
  * Returns raw string content (expected to be JSON).
  */
-export async function callLLM(systemPrompt: string, userPrompt: string): Promise<string> {
+export async function callLLM(
+  systemPrompt: string,
+  userPrompt: string,
+  userSignal?: AbortSignal,
+): Promise<string> {
   const cfg = getConfig();
   if (!cfg)
-    throw new Error(
-      'no LLM config — set one of OPENROUTER_API_KEY, AISTUDIO_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY',
-    );
+    throw new Error('no LLM config — set the selected provider key (UNBIASED_API_KEY for Pareto)');
 
-  if (cfg.provider === 'aistudio') {
-    return callGemini(cfg, systemPrompt, userPrompt);
-  }
-  return callOpenAICompatible(cfg as any, systemPrompt, userPrompt);
-}
-
-async function callOpenAICompatible(
-  cfg: { apiKey: string; model: string; baseUrl: string; provider: string },
-  systemPrompt: string,
-  userPrompt: string,
-): Promise<string> {
-  const client = new OpenAI({
-    apiKey: cfg.apiKey,
-    baseURL: cfg.baseUrl,
-    // openrouter recommends these headers but not required
-    defaultHeaders:
-      cfg.provider === 'openrouter'
-        ? {
-            'HTTP-Referer': 'https://github.com/handsfree',
-            'X-Title': 'HandsFree',
-          }
-        : undefined,
-  });
-
-  const res = await client.chat.completions.create({
-    model: cfg.model,
-    temperature: 0.1,
-    response_format: { type: 'json_object' },
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-  });
-
-  return res.choices[0]?.message?.content ?? '{}';
-}
-
-async function callGemini(
-  cfg: { apiKey: string; model: string },
-  systemPrompt: string,
-  userPrompt: string,
-): Promise<string> {
-  const genAI = new GoogleGenerativeAI(cfg.apiKey);
-  const model = genAI.getGenerativeModel({
-    model: cfg.model,
-    systemInstruction: systemPrompt,
-    generationConfig: {
+  const timeout = AbortSignal.timeout(12000);
+  const signal = userSignal ? AbortSignal.any([userSignal, timeout]) : timeout;
+  const gemini = cfg.provider === 'aistudio';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  let url: string;
+  let body: object;
+  if (gemini) {
+    url = `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent`;
+    headers['x-goog-api-key'] = cfg.apiKey;
+    body = {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        maxOutputTokens: 512,
+        ...(/^gemini-3.*flash/i.test(cfg.model)
+          ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
+          : /^gemini-2\.5-flash/i.test(cfg.model)
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : {}),
+      },
+    };
+  } else {
+    url = `${cfg.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    headers.Authorization = `Bearer ${cfg.apiKey}`;
+    if (cfg.provider === 'openrouter') {
+      headers['HTTP-Referer'] = 'https://github.com/handsfree';
+      headers['X-Title'] = 'HandsFree';
+    }
+    body = {
+      model: cfg.model,
       temperature: 0.1,
-      responseMimeType: 'application/json',
-    } as any,
+      max_tokens: 512,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+  }
+  // A single abortable request: SDK auto-retries cannot silently multiply latency.
+  const response = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
   });
-
-  const result = await model.generateContent(userPrompt);
-  const text = result.response.text();
-  return text ?? '{}';
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
+    throw new Error(
+      `${cfg.provider} HTTP ${response.status}: ${detail.error?.message?.slice(0, 240) ?? response.statusText}`,
+    );
+  }
+  const result = (await response.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = gemini
+    ? result.candidates?.[0]?.content?.parts
+        ?.filter((p) => !p.thought)
+        .map((p) => p.text ?? '')
+        .join('')
+    : result.choices?.[0]?.message?.content;
+  if (!text?.trim()) throw new Error(`${cfg.provider} returned an empty decision`);
+  return text;
 }

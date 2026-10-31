@@ -5,9 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>HandsFree</title>
     <style>
-      * { box-sizing: border-box; margin: 0; }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+      }
       body {
-        font: 14px system-ui, -apple-system, sans-serif;
+        font:
+          14px system-ui,
+          -apple-system,
+          sans-serif;
         background: #0a0a0a;
         color: #eee;
         min-height: 100vh;
@@ -16,18 +22,34 @@
         justify-content: center;
         padding: 24px;
       }
-      main { width: 100%; max-width: 480px; text-align: center; }
-      h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.5px; }
-      h1 span { color: #facc15; }
+      main {
+        width: 100%;
+        max-width: 480px;
+        text-align: center;
+      }
+      h1 {
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.5px;
+      }
+      h1 span {
+        color: #facc15;
+      }
       #status {
         margin-top: 6px;
         font-size: 13px;
         color: #a3a3a3;
         min-height: 18px;
       }
-      #status.busy { color: #facc15; }
-      #status.ok { color: #22c55e; }
-      #status.err { color: #ef4444; }
+      #status.busy {
+        color: #facc15;
+      }
+      #status.ok {
+        color: #22c55e;
+      }
+      #status.err {
+        color: #ef4444;
+      }
       #bar {
         margin-top: 20px;
         display: flex;
@@ -37,10 +59,13 @@
         border-radius: 16px;
         padding: 8px;
       }
-      #bar:focus-within { border-color: #facc15; }
+      #bar:focus-within {
+        border-color: #facc15;
+      }
       #mic {
         flex: none;
-        width: 44px; height: 44px;
+        width: 44px;
+        height: 44px;
         border-radius: 12px;
         border: 0;
         background: #fff;
@@ -48,18 +73,31 @@
         font-size: 19px;
         cursor: pointer;
       }
-      #mic.listening { background: #ef4444; color: #fff; animation: pulse 1s infinite; }
-      #mic.working { background: #facc15; }
-      @keyframes pulse { 50% { opacity: 0.55; } }
+      #mic.listening {
+        background: #ef4444;
+        color: #fff;
+        animation: pulse 1s infinite;
+      }
+      #mic.working {
+        background: #facc15;
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.55;
+        }
+      }
       #cmd {
-        flex: 1; min-width: 0;
+        flex: 1;
+        min-width: 0;
         background: transparent;
         border: 0;
         color: #fff;
         font-size: 15px;
         outline: none;
       }
-      #cmd::placeholder { color: #525252; }
+      #cmd::placeholder {
+        color: #525252;
+      }
       #go {
         flex: none;
         padding: 0 18px;
@@ -71,15 +109,22 @@
         font-size: 14px;
         cursor: pointer;
       }
-      #go:disabled { opacity: 0.4; cursor: default; }
-      #go:hover:not(:disabled) { background: #fde047; }
+      #go:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      #go:hover:not(:disabled) {
+        background: #fde047;
+      }
       #result {
         margin-top: 16px;
         min-height: 22px;
         font-size: 14px;
         color: #d4d4d4;
       }
-      #result:empty { display: none; }
+      #result:empty {
+        display: none;
+      }
       #demo {
         margin-top: 48px;
         padding-top: 16px;
@@ -89,7 +134,8 @@
         justify-content: center;
         flex-wrap: wrap;
       }
-      #demo button, #demo input {
+      #demo button,
+      #demo input {
         padding: 8px 14px;
         border-radius: 9px;
         border: 1px solid #2a2a2a;
@@ -97,10 +143,20 @@
         color: #d4d4d4;
         font-size: 13px;
       }
-      #demo button { cursor: pointer; }
-      #demo button:hover { border-color: #facc15; color: #facc15; }
-      #demo input { background: #0a0a0a; min-width: 140px; }
-      #demo input:focus { outline: 2px solid #facc15; }
+      #demo button {
+        cursor: pointer;
+      }
+      #demo button:hover {
+        border-color: #facc15;
+        color: #facc15;
+      }
+      #demo input {
+        background: #0a0a0a;
+        min-width: 140px;
+      }
+      #demo input:focus {
+        outline: 2px solid #facc15;
+      }
       #demo-label {
         width: 100%;
         font-size: 11px;
@@ -111,16 +167,29 @@
   </head>
   <body>
     <main>
-      <h1>Hands<span>Free</span></h1>
-      <div id="status">Tap mic or type below</div>
+      <section id="hf-controls">
+        <h1>Hands<span>Free</span></h1>
+        <div id="status">Tap mic or type below</div>
 
-      <div id="bar">
-        <button id="mic" title="Voice input" aria-label="Voice input">🎤</button>
-        <input id="cmd" placeholder="Try &quot;click sign in&quot;" autocomplete="off" autofocus aria-label="Command" />
-        <button id="go">→</button>
-      </div>
+        <div id="bar">
+          <button id="mic" title="Voice input" aria-label="Voice input">🎤</button>
+          <input
+            id="cmd"
+            placeholder='Try "click sign in"'
+            autocomplete="off"
+            autofocus
+            aria-label="Command"
+          />
+          <button id="go">→</button>
+        </div>
 
-      <div id="result" aria-live="polite"></div>
+        <div id="result" aria-live="polite"></div>
+        <div
+          id="timings"
+          style="margin-top: 12px; font-size: 11px; color: #737373"
+          aria-live="polite"
+        ></div>
+      </section>
 
       <div id="demo">
         <div id="demo-label">test targets — the agent clicks these</div>
@@ -138,7 +207,12 @@
       const result = document.getElementById('result');
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
-      const examples = ['click sign in', 'go to example.com', 'go to hacker news', 'fill Email with test@example.com'];
+      const examples = [
+        'click sign in',
+        'open Google, then search for cats',
+        'open YouTube, then search for Interstellar trailer',
+        'fill Email with test@example.com',
+      ];
       let ex = 0;
       setInterval(() => {
         if (document.activeElement !== cmd && !cmd.value)
@@ -149,6 +223,21 @@
         status.textContent = t;
         status.className = cls || '';
       }
+
+      const events = new EventSource('/events');
+      events.onmessage = (event) => {
+        const update = JSON.parse(event.data);
+        if (update.status && busy) {
+          const task =
+            update.taskCount > 1 ? `Task ${update.taskIndex}/${update.taskCount} · ` : '';
+          setStatus(task + update.status + (update.plan ? ' — ' + update.plan : ''), 'busy');
+        }
+        if (update.timings) {
+          const t = update.timings;
+          document.getElementById('timings').textContent =
+            `DOM ${t.observeMs}ms · AI ${(t.modelMs / 1000).toFixed(1)}s (${t.modelCalls} calls) · Act ${t.actMs}ms · Settle ${t.settleMs}ms · Total ${(t.totalMs / 1000).toFixed(1)}s`;
+        }
+      };
 
       let busy = false;
       function send(text) {
@@ -172,12 +261,17 @@
             if (d.interrupted) {
               result.textContent = '⚡ Stopped';
               setStatus('Stopped — try another command');
-            } else if (d.verification?.success || res.ok) {
-              result.textContent = '✓ ' + (d.candidate?.description || d.message || 'Done');
-              setStatus('Done', 'ok');
+            } else if (d.success === true) {
+              result.textContent = '✓ ' + (d.message || 'Done');
+              setStatus('Verified', 'ok');
             } else {
               result.textContent = '✗ ' + (d.message || 'Failed — rephrase and try again');
-              setStatus('Failed — tap mic or retype', 'err');
+              setStatus(
+                d.outcome === 'blocked'
+                  ? 'Blocked — see the reason below'
+                  : 'Failed — tap mic or retype',
+                'err',
+              );
             }
           })
           .catch(() => {
@@ -194,7 +288,8 @@
       }
 
       // mic: tap to talk, tap ■ to stop (same button)
-      let rec = null, listening = false;
+      let rec = null,
+        listening = false;
       if (!SR) {
         mic.disabled = true;
         mic.title = 'Voice needs Chrome — type instead';
@@ -245,9 +340,17 @@
           }).catch(() => {});
           return;
         }
-        if (!rec) { cmd.focus(); return; }
+        if (!rec) {
+          cmd.focus();
+          return;
+        }
         if (listening) rec.stop();
-        else try { rec.start(); } catch { /* busy */ }
+        else
+          try {
+            rec.start();
+          } catch {
+            /* busy */
+          }
       });
 
       go.addEventListener('click', () => send());
@@ -258,8 +361,13 @@
       // demo targets are real — clicking proves they work, voice does the same
       document.querySelectorAll('#demo button').forEach((el) => {
         el.addEventListener('click', () => {
-          if (el.textContent.includes('Sign In')) { location.hash = 'signed-in'; el.textContent = 'Signed in ✓'; }
-          else if (el.textContent.includes('Sign Up')) { location.hash = 'signed-up'; el.textContent = 'Signed up ✓'; }
+          if (el.textContent.includes('Sign In')) {
+            location.hash = 'signed-in';
+            el.textContent = 'Signed in ✓';
+          } else if (el.textContent.includes('Sign Up')) {
+            location.hash = 'signed-up';
+            el.textContent = 'Signed up ✓';
+          }
         });
       });
     </script>

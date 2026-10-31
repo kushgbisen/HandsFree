@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HandsFree — Form demo</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 40px 24px;
+        background: #0a0a0a;
+        color: #eee;
+        font:
+          15px/1.6 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 520px;
+        margin: 0 auto;
+      }
+      h1 {
+        line-height: 1.2;
+      }
+      p {
+        color: #aaa;
+      }
+      label {
+        display: block;
+        margin-top: 18px;
+      }
+      input,
+      select {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 12px;
+        margin-top: 5px;
+        border: 1px solid #444;
+        border-radius: 10px;
+        background: #191919;
+        color: white;
+        font: inherit;
+      }
+      button {
+        margin-top: 24px;
+        padding: 12px 22px;
+        border: 0;
+        border-radius: 10px;
+        background: #facc15;
+        font: inherit;
+        font-weight: bold;
+        cursor: pointer;
+      }
+      #receipt {
+        color: #4ade80;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="heading">Workshop registration</h1>
+      <p>
+        A labelled test environment for observing fields, filling values, native validation, and
+        confirmed submission.
+      </p>
+      <form id="registration">
+        <label for="name">Name</label><input id="name" name="name" required autocomplete="off" />
+        <label for="email">Email</label
+        ><input id="email" name="email" type="email" required autocomplete="off" />
+        <label for="topic">Topic</label>
+        <select id="topic" name="topic" required>
+          <option value="" disabled selected>Choose a topic</option>
+          <option value="ai">Artificial Intelligence</option>
+          <option value="web">Web Development</option>
+          <option value="data">Data Science</option>
+        </select>
+        <button type="submit">Submit registration</button>
+      </form>
+      <p id="receipt" role="status"></p>
+      <a href="/form.html">Reset demo form</a>
+    </main>
+    <script>
+      const form = document.getElementById('registration');
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!form.reportValidity()) return;
+        const name = document.getElementById('name').value;
+        const email = document.getElementById('email').value;
+        const topic = document.getElementById('topic').selectedOptions[0].text;
+        form.hidden = true;
+        document.getElementById('heading').textContent = 'Registration complete';
+        document.getElementById('receipt').textContent =
+          `Registered ${name} (${email}) for ${topic}.`;
+      });
+    </script>
+  </body>
+</html>

@@ -1,3 +1,5 @@
+import { validateKey, type Provider as APIProvider } from './llm.js';
+
 const providerSel = document.getElementById('provider') as HTMLSelectElement;
 const modelInput = document.getElementById('model') as HTMLInputElement;
 const modelHint = document.getElementById('modelHint') as HTMLDivElement;
@@ -11,13 +13,14 @@ const badgeText = document.getElementById('badgeText') as HTMLSpanElement;
 const eyeBtn = document.getElementById('eye') as HTMLButtonElement;
 const dotEl = document.getElementById('dot') as HTMLSpanElement;
 
-type Provider = 'aistudio' | 'openrouter' | 'deepseek' | 'openai';
+type Provider = Exclude<APIProvider, 'generic'>;
 
 const DEFAULT_MODEL: Record<Provider, string> = {
   aistudio: 'gemini-3.1-flash-lite',
   openrouter: 'google/gemini-2.0-flash-exp:free',
   deepseek: 'deepseek-chat',
   openai: 'gpt-4o-mini',
+  unbiased: 'pareto',
 };
 
 const KEY_HELP: Record<Provider, string> = {
@@ -29,6 +32,8 @@ const KEY_HELP: Record<Provider, string> = {
     'Key from <a href="https://platform.deepseek.com" target="_blank">platform.deepseek.com →</a>',
   openai:
     'Key from <a href="https://platform.openai.com/api-keys" target="_blank">platform.openai.com →</a>',
+  unbiased:
+    'Pareto key from <a href="https://platform.unbiased.ai" target="_blank">platform.unbiased.ai →</a>. Uses OpenAI-format chat; a saved Gemini key handles voice.',
 };
 
 function maskKey(k: string): string {
@@ -44,6 +49,8 @@ function setStatus(text: string, cls: '' | 'ok' | 'err') {
 function refreshProviderHelp() {
   const p = providerSel.value as Provider;
   modelHint.textContent = `Default: ${DEFAULT_MODEL[p]}`;
+  modelInput.readOnly = p === 'unbiased';
+  if (p === 'unbiased') modelInput.value = 'pareto';
   keyHint.innerHTML = KEY_HELP[p];
   keyInput.placeholder = p === 'aistudio' ? 'AIza…' : p === 'openrouter' ? 'sk-or-…' : 'sk-…';
 }
@@ -92,7 +99,10 @@ eyeBtn.addEventListener('click', () => {
 function readForm(): { provider: Provider; model: string; key: string } {
   return {
     provider: providerSel.value as Provider,
-    model: modelInput.value.trim() || DEFAULT_MODEL[providerSel.value as Provider],
+    model:
+      providerSel.value === 'unbiased'
+        ? 'pareto'
+        : modelInput.value.trim() || DEFAULT_MODEL[providerSel.value as Provider],
     key: keyInput.value.trim(),
   };
 }
@@ -103,20 +113,12 @@ saveBtn.addEventListener('click', async () => {
     setStatus('Paste a key first', 'err');
     return;
   }
-  // generic fields llm.ts reads + legacy alias + provider-specific slot
-  const providerKeyField =
-    provider === 'aistudio'
-      ? 'aistudioKey'
-      : provider === 'openrouter'
-        ? 'openrouterKey'
-        : provider === 'deepseek'
-          ? 'deepseekKey'
-          : 'openaiKey';
+  const providerKeyField = `${provider}Key`;
   await chrome.storage.local.set({
     provider,
     model,
     apiKey: key,
-    AISTUDIO_API_KEY: key,
+    ...(provider === 'aistudio' ? { AISTUDIO_API_KEY: key, aistudioModel: model } : {}),
     [providerKeyField]: key,
     hfKeyOk: false, // force a fresh validity probe on next page load
   });
@@ -129,7 +131,7 @@ saveBtn.addEventListener('click', async () => {
   setTimeout(() => window.close(), 800);
 });
 
-/** Test hits the real provider with a 1-token call — proves key + model work. */
+/** Shared validity probe; Pareto uses a real completion, never /models. */
 testBtn.addEventListener('click', async () => {
   const { provider, model, key } = readForm();
   if (!key) {
@@ -139,35 +141,7 @@ testBtn.addEventListener('click', async () => {
   testBtn.disabled = true;
   setStatus('Testing…', '');
   try {
-    if (provider === 'aistudio') {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: 'reply with {"ok":true}' }] }],
-            generationConfig: {
-              temperature: 0,
-              responseMimeType: 'application/json',
-              maxOutputTokens: 16,
-            },
-          }),
-        },
-      );
-      if (!res.ok) throw new Error(`Gemini ${res.status} — check key/model`);
-    } else {
-      const baseUrl =
-        provider === 'openrouter'
-          ? 'https://openrouter.ai/api/v1'
-          : provider === 'deepseek'
-            ? 'https://api.deepseek.com'
-            : 'https://api.openai.com/v1';
-      const res = await fetch(`${baseUrl}/models`, {
-        headers: { Authorization: `Bearer ${key}` },
-      });
-      if (!res.ok) throw new Error(`${provider} ${res.status} — key rejected`);
-    }
+    await validateKey({ provider, model, apiKey: key });
     setStatus('Key works ✓ — hit Save', 'ok');
   } catch (e) {
     setStatus(e instanceof Error ? e.message : 'Test failed', 'err');

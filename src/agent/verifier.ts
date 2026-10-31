@@ -1,82 +1,83 @@
-import { z } from 'zod';
-import type { Candidate } from '../browser/observe.js';
-import { callLLM, hasLLM } from './llm.js';
+import type { Receipt } from '../browser/actions.js';
+import type { Observation } from '../browser/observe.js';
 
-export const VerifierResultSchema = z.object({
-  success: z.boolean().describe('whether the intent was achieved'),
-  reason: z.string().describe('brief explanation'),
-});
+export const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase();
 
-export type VerifierResult = z.infer<typeof VerifierResultSchema>;
-
-const SYSTEM_PROMPT = `You are HandsFree verifier. You will be given the original intent, the planned action (including value for fills), and the before/after URLs and after candidates. Decide if the intent was achieved.
-
-Rules:
-- Respond with JSON: {"success": true/false, "reason": "<brief>"}
-- For click: success if the page changed (URL, candidate text, new content) or, if no navigation is expected, the click was performed — even if the element remains, return true unless an error is visible. When in doubt, return true.
-- For fill/type: success if the target input's description now contains the intended value. An input remaining in the list is expected — check its text/value.
-- Keep reason short (1 sentence).`;
-
-export async function verify(
-  intent: string,
-  plan: { value?: string | null },
-  beforeUrl: string,
-  afterUrl: string,
-  afterCandidates: Candidate[],
-): Promise<VerifierResult> {
-  if (!hasLLM()) {
-    return fallbackVerify(intent, plan, beforeUrl, afterUrl, afterCandidates);
-  }
-
-  const candidatesJson = JSON.stringify(
-    afterCandidates.map((c) => ({ id: c.id, description: c.description })),
-    null,
-    2,
+export function blocker(observation: Observation): string | null {
+  const text = [...observation.alerts, observation.title, observation.text].join(' ');
+  const match = text.match(
+    /captcha|verify (?:that )?you are human|unusual traffic|access denied|(?:sign|log) in to continue/i,
   );
-
-  const valueHint = plan.value ? `\nPlanned value: "${plan.value}"` : '';
-  const content = await callLLM(
-    SYSTEM_PROMPT,
-    `Intent: "${intent}"${valueHint}\nBefore URL: ${beforeUrl}\nAfter URL: ${afterUrl}\nAfter candidates:\n${candidatesJson}`,
-  );
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    throw new Error(`verifier: invalid JSON from model: ${content.slice(0, 200)}`);
-  }
-
-  const raw =
-    (parsed as any)?.success !== undefined ? parsed : ((parsed as any)?.verdict ?? parsed);
-  const result = VerifierResultSchema.parse(raw);
-  return result;
+  return match ? `Page is blocked: ${match[0]}` : null;
 }
 
-function fallbackVerify(
-  intent: string,
-  plan: { value?: string | null },
-  beforeUrl: string,
-  afterUrl: string,
-  afterCandidates: Candidate[],
-): VerifierResult {
-  if (beforeUrl !== afterUrl) {
-    return { success: true, reason: `fallback: URL changed ${beforeUrl} -> ${afterUrl}` };
+/** Common finish conditions are checked locally, with no verifier model request. */
+export function verifyLocal(
+  goal: string,
+  observation: Observation,
+  receipt: Receipt,
+): string | null {
+  if (blocker(observation)) return null;
+  const query = goal
+    .match(/^(?:please\s+)?(?:search(?: for)?|look up|google)\s+(.+)$/i)?.[1]
+    .replace(/^"|"$/g, '');
+  if (query && (receipt.submitAttempted || receipt.tool === 'navigate')) {
+    const url = new URL(observation.url);
+    const actual =
+      url.searchParams.get('q') ??
+      url.searchParams.get('search_query') ??
+      url.searchParams.get('query') ??
+      url.searchParams.get('search');
+    if (actual && normalize(actual) === normalize(query)) return `Results loaded for "${actual}"`;
+    const title = observation.title.split(/\s[-–—|]\s/)[0];
+    if (observation.url !== receipt.fromUrl && normalize(title) === normalize(query))
+      return `Opened "${title}" after search; destination title confirmed`;
   }
-  // for fill, check if intended value appears in any candidate description
-  if (plan.value) {
-    const v = plan.value.toLowerCase();
-    const found = afterCandidates.some((c) => c.description.toLowerCase().includes(v));
-    if (found)
-      return { success: true, reason: `fallback: value "${plan.value}" found in candidates` };
-  }
-  if (afterCandidates.length > 0) {
-    // for click, if URL didn't change but we have candidates, assume click was performed (conservative)
-    // don't penalize static test pages where button remains
-    return {
-      success: true,
-      reason: 'fallback: page still has candidates, assuming click performed',
-    };
-  }
-  return { success: false, reason: 'fallback: no candidates after' };
+  const fill = goal.match(/^(?:fill|type(?: into)?)\s+(.+?)\s+with\s+(.+)$/i);
+  if (
+    fill &&
+    receipt.tool === 'fill' &&
+    !receipt.submitAttempted &&
+    receipt.valueMatches &&
+    normalize(receipt.target ?? '').includes(normalize(fill[1])) &&
+    receipt.value === fill[2].replace(/^"|"$/g, '')
+  )
+    return `Filled ${receipt.target}; exact value confirmed`;
+  const click = goal.match(/^(?:click|tap|press)(?: on)?\s+(.+)$/i);
+  if (
+    click &&
+    receipt.tool === 'click' &&
+    normalize(receipt.target ?? '').includes(normalize(click[1]))
+  )
+    return `Clicked ${receipt.target}${receipt.changed ? '; page change observed' : ''}`;
+  if (
+    /^(?:open|visit|go to)\b/i.test(goal) &&
+    receipt.tool === 'click' &&
+    receipt.href &&
+    new URL(receipt.href).href === new URL(observation.url).href
+  )
+    return `Opened ${receipt.target}; destination confirmed`;
+  if (/^scroll\b/i.test(goal) && receipt.tool === 'scroll' && receipt.changed)
+    return 'Page scrolled';
+  return null;
+}
+
+export function evidenceExists(
+  quote: string,
+  observation: Observation,
+  receipts: Receipt[],
+): boolean {
+  const sources = [
+    observation.title,
+    observation.url,
+    observation.text,
+    ...observation.alerts,
+    ...observation.candidates
+      .filter((c) => !c.sensitive)
+      .map((c) =>
+        JSON.stringify({ name: c.name, value: c.value, checked: c.checked, selected: c.selected }),
+      ),
+    ...receipts.filter((r) => r.valueMatches).map((r) => `${r.target}: value ${r.value} confirmed`),
+  ];
+  return !!normalize(quote) && sources.some((text) => normalize(text).includes(normalize(quote)));
 }

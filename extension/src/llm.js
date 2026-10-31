@@ -1,3 +1,17 @@
+const DEFAULT_MODEL = {
+  aistudio: 'gemini-3.1-flash-lite',
+  openrouter: 'google/gemini-2.0-flash-exp:free',
+  deepseek: 'deepseek-chat',
+  openai: 'gpt-4o-mini',
+  unbiased: 'pareto',
+  generic: 'gpt-4o-mini',
+};
+const BASE_URL = {
+  openrouter: 'https://openrouter.ai/api/v1',
+  deepseek: 'https://api.deepseek.com',
+  openai: 'https://api.openai.com/v1',
+  unbiased: 'https://api.unbiased.ai/v1',
+};
 export async function getConfig() {
   const data = await chrome.storage.local.get([
     'apiKey',
@@ -7,30 +21,23 @@ export async function getConfig() {
     'openrouterKey',
     'deepseekKey',
     'openaiKey',
+    'unbiasedKey',
+    'AISTUDIO_API_KEY',
+    'baseUrl',
   ]);
   // popup stores apiKey generically, plus explicit provider/model
   const provider = data.provider || detectProvider(data);
   const apiKey =
+    data[`${provider}Key`] ||
     data.apiKey ||
-    data.aistudioKey ||
-    data.openrouterKey ||
-    data.deepseekKey ||
-    data.openaiKey ||
-    (await chrome.storage.local.get('AISTUDIO_API_KEY')).AISTUDIO_API_KEY;
-  if (!apiKey) return null;
-  if (provider === 'openrouter') {
-    return {
-      provider: 'openrouter',
-      apiKey,
-      model: data.model || 'google/gemini-2.0-flash-exp:free',
-      baseUrl: 'https://openrouter.ai/api/v1',
-    };
-  }
-  // default to aistudio gemini for free tier
+    (provider === 'aistudio' ? data.AISTUDIO_API_KEY : undefined);
+  if (!apiKey || !(provider in DEFAULT_MODEL)) return null;
+  if (provider === 'generic' && !data.baseUrl) return null;
   return {
-    provider: 'aistudio',
+    provider,
     apiKey,
-    model: data.model || 'gemini-3.1-flash-lite',
+    model: provider === 'unbiased' ? 'pareto' : data.model || DEFAULT_MODEL[provider],
+    baseUrl: provider === 'generic' ? data.baseUrl : BASE_URL[provider],
   };
 }
 function detectProvider(data) {
@@ -38,14 +45,11 @@ function detectProvider(data) {
   if (data.aistudioKey) return 'aistudio';
   if (data.deepseekKey) return 'deepseek';
   if (data.openaiKey) return 'openai';
+  if (data.unbiasedKey) return 'unbiased';
   return 'aistudio';
 }
-function openAIBaseUrl(provider) {
-  return provider === 'openrouter'
-    ? 'https://openrouter.ai/api/v1'
-    : provider === 'deepseek'
-      ? 'https://api.deepseek.com'
-      : 'https://api.openai.com/v1';
+function openAIBaseUrl(config) {
+  return (config.baseUrl || BASE_URL[config.provider] || BASE_URL.openai).replace(/\/$/, '');
 }
 /**
  * Streaming LLM call (SSE) — pushes growing text to onDelta so the pill
@@ -65,7 +69,7 @@ export async function streamLLM(system, user, onDelta, signal) {
       generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
     };
   } else {
-    url = `${openAIBaseUrl(cfg.provider)}/chat/completions`;
+    url = `${openAIBaseUrl(cfg)}/chat/completions`;
     if (cfg.provider === 'openrouter') {
       headers['HTTP-Referer'] = 'https://github.com/handsfree';
       headers['X-Title'] = 'HandsFree';
@@ -128,10 +132,28 @@ export async function hasLLM() {
   return (await getConfig().catch(() => null)) !== null;
 }
 /** Cheap validity probe: one tiny request, 8 s cap. Throws when rejected. */
-export async function validateKey() {
-  const cfg = await getConfig();
+export async function validateKey(config) {
+  const cfg = config ?? (await getConfig());
   if (!cfg) throw new Error('no key saved');
-  const signal = AbortSignal.timeout(8000);
+  const signal = AbortSignal.timeout(cfg.provider === 'unbiased' ? 30000 : 8000);
+  if (cfg.provider === 'unbiased') {
+    // Unbiased has no GET /v1/models: prove authentication with a real completion.
+    const res = await fetch(`${openAIBaseUrl(cfg)}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      signal,
+      body: JSON.stringify({
+        model: 'pareto',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+      }),
+    });
+    if (!res.ok) throw new Error(`Unbiased ${res.status} — check key and account access`);
+    const reply = await res.json();
+    if (!reply.choices?.[0]?.message?.content?.trim())
+      throw new Error('Unbiased returned an empty reply');
+    return;
+  }
   if (cfg.provider === 'aistudio') {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}?key=${cfg.apiKey}`,
@@ -145,7 +167,7 @@ export async function validateKey() {
     headers['HTTP-Referer'] = 'https://github.com/handsfree';
     headers['X-Title'] = 'HandsFree';
   }
-  const res = await fetch(`${openAIBaseUrl(cfg.provider)}/models`, { headers, signal });
+  const res = await fetch(`${openAIBaseUrl(cfg)}/models`, { headers, signal });
   if (!res.ok) throw new Error(`rejected (${res.status}) — check key and model`);
 }
 export async function callLLM(system, user, signal) {
@@ -170,13 +192,7 @@ export async function callLLM(system, user, signal) {
     const j = await res.json();
     return j.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   }
-  // OpenAI-compatible (openrouter, deepseek, openai)
-  const baseUrl =
-    cfg.provider === 'openrouter'
-      ? 'https://openrouter.ai/api/v1'
-      : cfg.provider === 'deepseek'
-        ? 'https://api.deepseek.com'
-        : 'https://api.openai.com/v1';
+  const baseUrl = openAIBaseUrl(cfg);
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -207,8 +223,22 @@ export async function callLLM(system, user, signal) {
  * Gemini transcribes audio natively; OpenAI-compatible providers use Whisper.
  */
 export async function transcribeAudio(b64, mime, signal) {
-  const cfg = await getConfig();
+  let cfg = await getConfig();
   if (!cfg) throw new Error('No API key — set in HandsFree popup');
+  if (cfg.provider === 'unbiased') {
+    // Pareto is text-only. Preserve the separately saved Gemini voice provider.
+    const voice = await chrome.storage.local.get([
+      'aistudioKey',
+      'AISTUDIO_API_KEY',
+      'aistudioModel',
+    ]);
+    const apiKey = voice.aistudioKey || voice.AISTUDIO_API_KEY;
+    if (!apiKey)
+      throw new Error(
+        'Pareto needs a separate Gemini key for voice — save Gemini first, then switch back to Unbiased; or type your command',
+      );
+    cfg = { provider: 'aistudio', apiKey, model: voice.aistudioModel || 'gemini-3.1-flash-lite' };
+  }
   const timeout = AbortSignal.timeout(25000);
   const anyOf = AbortSignal.any;
   const sig =
@@ -264,7 +294,7 @@ export async function transcribeAudio(b64, mime, signal) {
     headers['HTTP-Referer'] = 'https://github.com/handsfree';
     headers['X-Title'] = 'HandsFree';
   }
-  const res = await fetch(`${openAIBaseUrl(cfg.provider)}/audio/transcriptions`, {
+  const res = await fetch(`${openAIBaseUrl(cfg)}/audio/transcriptions`, {
     method: 'POST',
     headers,
     signal: sig,
