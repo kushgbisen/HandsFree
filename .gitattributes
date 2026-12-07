@@ -1,6 +1,11 @@
 # Enforce LF line endings
 * text=auto eol=lf
 
+# Windows launchers must stay CRLF: cmd.exe mis-parses LF-only labels/if-blocks
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
 # Explicit binary
 *.png binary
 *.jpg binary
