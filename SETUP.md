@@ -44,12 +44,11 @@ setup.bat
 passes any arguments through (`setup.bat -Branch main`), and keeps the window open so
 you can read the result.
 
-PowerShell equivalent:
-
-```powershell
-cd "$HOME\HandsFree"
-.\setup\setup-all.ps1
-```
+`setup.bat` is self-contained: it does **not** call the numbered `setup\*.ps1` files.
+Those are legacy. They are UTF-8 without a BOM, which Windows PowerShell 5.1
+mis-reads as ANSI and fails to parse (`Unexpected token ...`). If you want them
+usable again, either run them with PowerShell 7 (`pwsh`) or re-save them as
+UTF-8 **with BOM**.
 
 This runs, in order:
 
