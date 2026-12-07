@@ -1,8 +1,9 @@
 # HandsFree — Setup Guide (Windows, fresh machine)
 
 Repo: **https://github.com/kushgbisen/HandsFree** (public, default branch `dev`).
-Product = the Node server in `src/` (Express + Playwright + WebSocket). It drives a
-visible Chrome window and injects the HandsFree pill into every page.
+Product = the **Chrome extension** in `extension/` (voice + text control in your own
+browser profile). The Node server in `src/` is an optional Playwright twin that exposes
+the same agent over HTTP (`/command`, `/trace`, `/health`).
 
 You need: Windows 10/11, PowerShell, internet for the first install only. After
 setup, voice recognition runs **offline** (Windows System.Speech, or local Whisper).
@@ -31,6 +32,20 @@ Close and reopen PowerShell afterwards if any later command says it's missing.
 
 ## B. Full setup (one command)
 
+Double-click **`setup.bat`** in the repo root, or from a terminal:
+
+```bat
+cd "%USERPROFILE%\HandsFree"
+setup.bat
+```
+
+`setup.bat` is just a wrapper: it runs the same PowerShell chain below with
+`-ExecutionPolicy Bypass` for that process only (nothing on your machine is changed),
+passes any arguments through (`setup.bat -Branch main`), and keeps the window open so
+you can read the result.
+
+PowerShell equivalent:
+
 ```powershell
 cd "$HOME\HandsFree"
 .\setup\setup-all.ps1
@@ -38,12 +53,12 @@ cd "$HOME\HandsFree"
 
 This runs, in order:
 
-| Script                           | Does                                                                               |
-| -------------------------------- | ---------------------------------------------------------------------------------- |
-| `setup/00-install-tools.ps1`     | Scoop (or winget fallback), Git, Node LTS >= 20, Chrome — skips what's present     |
-| `setup/01-clone-and-install.ps1` | Clone/update + `npm ci` + Playwright Chromium + `.env` (OpenCode Go + key prompt)  |
-| `setup/02-verify.ps1`            | Node, deps, Playwright Chromium, typecheck, build, Windows speech engine           |
-| `setup/03-warmup.ps1`            | Pre-downloads the local Whisper model (~40 MB) so `set speech to local` is instant |
+| Script                           | Does                                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `setup/00-install-tools.ps1`     | Scoop (or winget fallback), Git, Node LTS >= 20, Chrome — skips what's present                                |
+| `setup/01-clone-and-install.ps1` | Clone/update + `npm ci` + **extension JS build** + Playwright Chromium + `.env` + key prompt                  |
+| `setup/02-verify.ps1`            | Node, deps, Playwright Chromium, server typecheck/build, **extension typecheck/build**, Windows speech engine |
+| `setup/03-warmup.ps1`            | Pre-downloads the local Whisper model (~40 MB) so `set speech to local` is instant                            |
 
 Each script also runs standalone. Re-running is always safe. `01` will prompt you
 to paste your **API key** (masked) — it's stored in `.env`.

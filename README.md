@@ -21,7 +21,8 @@ The floating controls follow navigation and can send commands directly through a
 Playwright binding. Provider keys stay on the server; no provider key is injected
 into a target page. A missing key enables basic explicit click/fill/search commands.
 
-New machine? Start at [SETUP.md](./SETUP.md) (Windows + Scoop one-command setup).
+New machine? Double-click **`setup.bat`** (Windows one-command setup) — details in
+[SETUP.md](./SETUP.md).
 
 ## Quick start
 
