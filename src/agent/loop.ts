@@ -1,13 +1,15 @@
 import PQueue from 'p-queue';
 import type { Page } from 'playwright';
 import { getPage } from '../browser/launch.js';
-import { observePage, type Observation } from '../browser/observe.js';
+import { observePage, type Observation, type Candidate } from '../browser/observe.js';
 import { executeAction, type Receipt } from '../browser/actions.js';
 import type { HudUpdate } from '../browser/hud.js';
-import { plan, ModelOutputError, type Decision, type Action } from './planner.js';
+import { plan, ModelOutputError, basicDecision, type Decision, type Action } from './planner.js';
 import { hasLLM } from './llm.js';
 import { blocker, evidenceExists, verifyLocal } from './verifier.js';
-import { directTarget, splitGoal } from './tasks.js';
+import { directTarget, splitGoal, loginGoal, resolveUrl } from './tasks.js';
+import { getCredential } from './credentials.js';
+import { loginFlow } from '../browser/login.js';
 
 export const queue: PQueue = new PQueue({ concurrency: 1 });
 export type Timings = {
@@ -29,10 +31,25 @@ export type GoalResult = {
   tasks?: Array<{ goal: string; outcome: GoalResult['outcome']; reason: string }>;
 };
 export type Decider = typeof plan;
+export type TraceEntry =
+  | { kind: 'goal'; goal: string; tasks: string[] }
+  | {
+      kind: 'observe';
+      step: number;
+      url: string;
+      title: string;
+      text: string;
+      alerts: string[];
+      candidates: Candidate[];
+    }
+  | { kind: 'plan'; step: number; decision: Decision }
+  | { kind: 'act'; step: number; action: Action; receipt: Receipt }
+  | { kind: 'finish'; outcome: GoalResult['outcome']; reason: string; evidence: string[] };
 type Options = {
   page?: Page;
   decide?: Decider;
   onUpdate?: (update: HudUpdate) => Promise<void> | void;
+  onTrace?: (entry: TraceEntry) => void;
   context?: string[];
 };
 
@@ -75,11 +92,20 @@ export async function runGoal(
     });
   };
   const pageNow = () => options.page ?? getPage();
-  const scan = async (): Promise<Observation> => {
+  const scan = async (step = 0): Promise<Observation> => {
     signal.throwIfAborted();
     const start = performance.now();
     const observation = await observePage(pageNow(), signal);
     timings.observeMs += Math.round(performance.now() - start);
+    options.onTrace?.({
+      kind: 'observe',
+      step,
+      url: observation.url,
+      title: observation.title,
+      text: observation.text,
+      alerts: observation.alerts,
+      candidates: observation.candidates,
+    });
     return observation;
   };
   const execute = async (action: Action, observation: Observation): Promise<Receipt> => {
@@ -94,6 +120,7 @@ export async function runGoal(
       throw error;
     }
   };
+  const trace = (entry: TraceEntry) => options.onTrace?.(entry);
   const finish = async (
     outcome: GoalResult['outcome'],
     reason: string,
@@ -105,6 +132,7 @@ export async function runGoal(
       verification: `${outcome === 'success' ? '✓' : outcome === 'blocked' ? 'Blocked:' : 'Failed:'} ${reason}`,
       showStop: false,
     });
+    trace({ kind: 'finish', outcome, reason, evidence });
     console.log(`[goal] ${outcome}: ${reason} | ${JSON.stringify(timings)}`);
     return {
       success: outcome === 'success',
@@ -138,7 +166,7 @@ export async function runGoal(
       };
       const receipt = await execute({ tool: 'navigate', target }, before);
       receipts.push(receipt);
-      const after = await scan();
+      const after = await scan(0);
       const blocked = blocker(after);
       if (blocked) return finish('blocked', blocked);
       if (
@@ -148,7 +176,30 @@ export async function runGoal(
         return finish('success', `Opened ${after.url}`, [after.url]);
       history.push(`Requested ${target}; landed on ${after.url}. Check the redirect.`);
     }
-    let observation = await scan();
+    const loginSite = loginGoal(goal);
+    if (loginSite) {
+      const credential = getCredential(loginSite);
+      if (!credential)
+        return finish(
+          'blocked',
+          `No saved login for "${loginSite}". Say: save login <site> <username> <password>`,
+        );
+      const loginUrl = resolveUrl(loginSite);
+      if (!loginUrl)
+        return finish('blocked', `Unknown site "${loginSite}" — add site ${loginSite} <url> first`);
+      await emit({ status: 'Logging in', plan: loginUrl });
+      const loginResult = await loginFlow(
+        pageNow(),
+        { url: loginUrl, username: credential.username, password: credential.password },
+        signal,
+      );
+      return finish(
+        loginResult.success ? 'success' : 'blocked',
+        loginResult.reason,
+        loginResult.success ? ['Logged in'] : [],
+      );
+    }
+    let observation = await scan(0);
     let lastError = '';
     let previousNoChange = '';
     let failures = 0;
@@ -176,10 +227,15 @@ export async function runGoal(
         }
       }
       signal.throwIfAborted();
+      if (!decision && !options.decide) {
+        decision = basicDecision(goal, observation.candidates);
+        lastError = 'Model kept returning invalid JSON; used the deterministic fallback.';
+      }
       if (!decision) throw new Error('No executable decision');
+      trace({ kind: 'plan', step: step + 1, decision });
       if ('done' in decision) {
         if (decision.outcome !== 'success') return finish(decision.outcome, decision.reason);
-        observation = await scan();
+        observation = await scan(step + 1);
         if (evidenceExists(decision.evidence ?? '', observation, receipts))
           return finish('success', decision.reason, [decision.evidence!]);
         if (++badCompletions > 1)
@@ -214,11 +270,14 @@ export async function runGoal(
           receipt = await execute(action, observation);
           receipts.push(receipt);
           history.push(JSON.stringify(receipt));
+          trace({ kind: 'act', step: step + 1, action, receipt });
           // Only stable fills share a snapshot; page-changing interactions end the batch.
           if (action.tool !== 'fill' || action.submit) break;
         }
         if (!receipt) throw new Error('Empty action batch');
-        const after = await scan();
+        failures = 0;
+        badCompletions = 0;
+        const after = await scan(step + 1);
         const blockedAfter = blocker(after);
         if (blockedAfter) return finish('blocked', blockedAfter);
         const verified = verifyLocal(goal, after, receipt);
@@ -236,7 +295,7 @@ export async function runGoal(
         history.push(`Action failed: ${lastError}`);
         if (++failures > 2) return finish('failed', `Action kept failing: ${lastError}`);
         await emit({ status: 'Recovering', plan: lastError });
-        observation = await scan();
+        observation = await scan(step + 1);
       }
     }
     return finish('failed', 'Stopped after eight steps without verified completion');
@@ -259,6 +318,7 @@ export async function runChain(
   options: Options = {},
 ): Promise<GoalResult> {
   const tasks = splitGoal(goal);
+  options.onTrace?.({ kind: 'goal', goal, tasks });
   const results: GoalResult[] = [];
   for (let index = 0; index < tasks.length; index++) {
     signal.throwIfAborted();

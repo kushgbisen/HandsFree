@@ -20,7 +20,7 @@ export type Candidate = {
   options?: Array<{ label: string; value: string }>;
 };
 
-export type PageContext = { headings: string[]; messages: string[] };
+export type PageContext = { headings: string[]; messages: string[]; text?: string };
 export type Observation = { candidates: Candidate[]; context: PageContext };
 export type ToolReceipt = {
   ok: true;
@@ -72,7 +72,7 @@ export async function observePage(tabId: number, retries = 2): Promise<Observati
       };
     } catch (e) {
       lastErr = e;
-      if (i < retries) await sleep(350);
+      if (i < retries) await sleep(200);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error('observe failed');
@@ -148,7 +148,7 @@ export async function navigateTab(
     if (Date.now() - start > timeoutMs) {
       throw new Error('page took too long to load');
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 150));
   }
 }
 

@@ -55,7 +55,10 @@ function injectHud() {
     #${HUD_ID} #hf-dot.busy{background:#ffd60a;box-shadow:0 0 6px rgba(255,214,10,0.7);animation:hf-blink 1s infinite}
     @keyframes hf-blink{50%{opacity:0.35}}
     #${HUD_ID} #hf-brand{font-size:10.5px;font-weight:600;letter-spacing:0.14em;color:#8e8e93}
-    #${HUD_ID} #hf-min{margin-left:auto;width:24px;height:24px;border-radius:50%;border:0;background:transparent;color:#8e8e93;display:grid;place-items:center;cursor:pointer;transition:background 0.15s ease,color 0.15s ease,transform 0.15s ease}
+    #${HUD_ID} #hf-mode{margin-left:auto;font-size:9px;font-weight:700;letter-spacing:0.1em;padding:2px 7px;border-radius:999px;background:rgba(255,214,10,0.14);color:#ffd60a;border:1px solid rgba(255,214,10,0.35);transition:background 0.2s ease,color 0.2s ease,border-color 0.2s ease}
+    #${HUD_ID} #hf-mode.smart{background:rgba(48,209,88,0.14);color:#30d158;border-color:rgba(48,209,88,0.35)}
+    #${HUD_ID} #hf-mode.bad{background:rgba(255,69,58,0.14);color:#ff453a;border-color:rgba(255,69,58,0.4)}
+    #${HUD_ID} #hf-min{width:24px;height:24px;border-radius:50%;border:0;background:transparent;color:#8e8e93;display:grid;place-items:center;cursor:pointer;transition:background 0.15s ease,color 0.15s ease,transform 0.15s ease}
     #${HUD_ID} #hf-min:hover{background:rgba(255,255,255,0.1);color:#fff}
     #${HUD_ID} #hf-min:active{transform:scale(0.92)}
     #${HUD_ID} #hf-status{color:#f5f5f7;font-weight:500;min-height:20px;margin-bottom:6px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
@@ -85,6 +88,9 @@ function injectHud() {
       #${HUD_ID} #hf-status{color:#1d1d1f}
       #${HUD_ID} #hf-think{color:#6e6e73}
       #${HUD_ID} #hf-think.live{background:linear-gradient(90deg,#6e6e73 25%,#b8860b 50%,#6e6e73 75%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;color:transparent}
+      #${HUD_ID} #hf-mode{background:rgba(0,0,0,0.05);color:#8a6d1a;border-color:rgba(0,0,0,0.12)}
+      #${HUD_ID} #hf-mode.smart{background:rgba(27,138,60,0.1);color:#1b8a3c;border-color:rgba(27,138,60,0.3)}
+      #${HUD_ID} #hf-mode.bad{background:rgba(255,69,58,0.12);color:#c72a35;border-color:rgba(255,69,58,0.35)}
       #${HUD_ID} #hf-min:hover{background:rgba(0,0,0,0.06);color:#000}
       #${HUD_ID} #hf-mic{background:#1d1d1f;color:#fff}
       #${HUD_ID} #hf-mic.listening{background:#ff453a;color:#fff}
@@ -101,6 +107,7 @@ function injectHud() {
     <div id="hf-top">
       <span id="hf-dot"></span>
       <span id="hf-brand">HANDSFREE</span>
+      <span id="hf-mode">BASIC</span>
       <button id="hf-min" title="Minimize">${MINUS_SVG}</button>
     </div>
     <div id="hf-body">
@@ -138,26 +145,16 @@ function injectHud() {
     }
   });
   // first-run nudge: no key saved and pill still idle → point at the toolbar.
-  // dead context (extension reloaded) → say so instead of failing silently.
-  try {
-    if (!chrome.runtime?.id) throw new Error('dead');
-    chrome.runtime
-      .sendMessage({ type: 'hello' })
-      .then((res) => {
-        const st = document.getElementById('hf-status');
-        if (!st || !st.textContent?.startsWith('Tap mic')) return;
-        if (res && !res.hasKey) {
-          setPillStatus('Set your key via the toolbar icon — basic mode until then');
-        } else if (res && res.hasKey && res.keyOk === false) {
-          setPillStatus('Saved key was rejected — open the toolbar popup, hit Test, then Save');
-        }
-      })
-      .catch(() => {
-        setPillStatus('Extension updated — refresh this tab');
-      });
-  } catch {
-    setPillStatus('Extension updated — refresh this tab');
-  }
+  refreshKeyStatus();
+  void chrome.runtime
+    .sendMessage({ type: 'hudState' })
+    .then((res) => {
+      const u = res?.update;
+      // restore the run's current state, including a result that landed while
+      // this page was reloading (the background only keeps it for a few seconds)
+      if (u) applyHudUpdate(u);
+    })
+    .catch(() => {});
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', injectHud);
 else injectHud();
@@ -167,6 +164,48 @@ new MutationObserver(() => {
 function setPillStatus(t) {
   const st = document.getElementById('hf-status');
   if (st) st.textContent = t;
+}
+/** Statuses that are safe to overwrite with a fresh key check. */
+const IDLE_STATUS = /^(Tap mic|No key yet|Saved key was rejected|Extension updated)/;
+/**
+ * Ask the background whether a working key exists, then reflect it on the
+ * pill: SMART/BASIC chip + a nudge when there is no (or a rejected) key.
+ * Re-run on every `configSaved` so saving in the popup updates open tabs live.
+ */
+function refreshKeyStatus() {
+  const setMode = (cls, text) => {
+    const mode = document.getElementById('hf-mode');
+    if (!mode) return;
+    mode.textContent = text;
+    mode.classList.toggle('smart', cls === 'smart');
+    mode.classList.toggle('bad', cls === 'bad');
+  };
+  try {
+    if (!chrome.runtime?.id) throw new Error('dead');
+    chrome.runtime
+      .sendMessage({ type: 'hello' })
+      .then((res) => {
+        const hasKey = !!(res && res.hasKey);
+        const bad = hasKey && res.keyOk === false;
+        const smart = hasKey && !bad;
+        setMode(bad ? 'bad' : smart ? 'smart' : '', bad ? 'KEY?' : smart ? 'SMART' : 'BASIC');
+        const st = document.getElementById('hf-status');
+        if (!st || !IDLE_STATUS.test(st.textContent || '')) return; // command in flight
+        if (!res) st.textContent = 'Extension updated — refresh this tab';
+        else if (!hasKey)
+          st.textContent = 'No key yet — open the toolbar popup to enable smart mode';
+        else if (bad)
+          st.textContent = 'Saved key was rejected — open the popup, hit Test, then Save';
+        else st.textContent = 'Tap mic or type below';
+      })
+      .catch(() => {
+        setMode('', 'BASIC');
+        setPillStatus('Extension updated — refresh this tab');
+      });
+  } catch {
+    setMode('', 'BASIC');
+    setPillStatus('Extension updated — refresh this tab');
+  }
 }
 let recording = null;
 const REC_MAX_MS = 20000;
@@ -544,18 +583,45 @@ function pageContext() {
     .filter((el) => isVisible(el) && el.willValidate && !el.validity.valid)
     .map((el) => `${accessibleName(el) || 'Field'}: ${el.validationMessage}`)
     .slice(0, 4);
+  // The model can only reason about what it is shown: give it the readable text
+  // of the main region, so "summarize", "cheapest", "what does it say" can work.
+  // Take the RICHEST content region, not the first match: some sites ship a
+  // decorative <main>/<article> (books.toscrape: 48 chars) while the real
+  // content is in the body. Prefer a region only when it is substantial.
+  const norm = (el) => (el?.innerText ?? '').replace(/\s+/g, ' ').trim();
+  const bodyText = norm(document.body);
+  const regions = Array.from(document.querySelectorAll('main, [role="main"], article'))
+    .map(norm)
+    .sort((a, b) => b.length - a.length);
+  const richest = regions[0] ?? '';
+  let text = richest.length > bodyText.length * 0.4 ? richest : bodyText;
+  const hud = document.getElementById(HUD_ID);
+  if (hud) text = text.replace((hud.innerText ?? '').replace(/\s+/g, ' ').trim(), '');
   return {
     headings: texts('h1, h2, [role="heading"]'),
     messages: [
       ...texts('[role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"]'),
       ...invalid,
     ],
+    // head+tail is applied again by the loop; keep a generous sample here
+    text: text.slice(0, 6000),
   };
 }
 async function scrollPage() {
-  const before = window.scrollY;
-  window.scrollBy({ top: window.innerHeight * 0.8, behavior: 'instant' });
-  return { ok: true, tool: 'scroll', changed: window.scrollY !== before };
+  // Pages like Gmail scroll an inner container, not the window: walk up to the
+  // nearest scrollable ancestor and report the change from THAT element.
+  const scroller = () => {
+    for (let node = document.scrollingElement; node; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight + 40) return node;
+    }
+    return document.body;
+  };
+  const target = scroller();
+  const before = target.scrollTop;
+  const step = Math.round((target.clientHeight || window.innerHeight) * 0.8);
+  target.scrollBy({ top: step, behavior: 'instant' });
+  if (target.scrollTop === before) window.scrollBy({ top: step, behavior: 'instant' });
+  return { ok: true, tool: 'scroll', changed: target.scrollTop !== before };
 }
 let lastHl = null;
 async function highlight(selector, id) {
@@ -570,7 +636,7 @@ async function highlight(selector, id) {
     lastHl = el;
     el.classList.add(HIGHLIGHT_CLASS);
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 150));
   }
 }
 function fieldValue(el) {
@@ -785,34 +851,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
       } else if (msg.type === 'pressEnter') {
         sendResponse(await pressEnter(msg.selector, msg.id));
+      } else if (msg.type === 'configSaved') {
+        // popup saved a key → re-probe and flip the pill without a reload
+        refreshKeyStatus();
+        sendResponse({ ok: true });
       } else if (msg.type === 'hud') {
-        const u = msg.update;
-        const st = document.getElementById('hf-status');
-        const dot = document.getElementById('hf-dot');
-        const think = document.getElementById('hf-think');
-        if (think && u.thought !== undefined) think.textContent = u.thought;
-        if (think) think.classList.toggle('live', !!u.thinking);
-        if (u.transcript !== undefined && st) {
-          st.textContent = u.isFinal ? `Heard: "${u.transcript}"` : u.transcript || 'Listening…';
-        }
-        if (u.plan !== undefined && st && u.plan) st.textContent = u.plan;
-        if (u.status !== undefined && st) st.textContent = u.status;
-        if (u.verification !== undefined && st && u.verification) st.textContent = u.verification;
-        // Terminal result (verification present, or a settled status) must
-        // ALWAYS release the mic — otherwise the button stays a stop square
-        // after the first command and "tap to speak" becomes "tap to stop".
-        const terminal =
-          u.verification !== undefined ||
-          /verified|blocked|failed|interrupted|stopped|\bdone\b/i.test(u.status || '');
-        const working =
-          u.working ??
-          (terminal
-            ? false
-            : u.showStop || (u.status && !/idle|need help|interrupt/i.test(u.status)));
-        if (dot) dot.classList.toggle('busy', !!working || !!u.showMic);
-        if (u.showMic) setMic('listening');
-        else if (working) setMic('working');
-        else setMic('idle');
+        applyHudUpdate(msg.update);
         sendResponse({ ok: true });
       }
     } catch (e) {
@@ -822,3 +866,39 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   })();
   return true;
 });
+/**
+ * Apply one pill update. Also used on load: after a navigation the page is new,
+ * so the background replays the run's current state instead of showing "idle".
+ */
+function applyHudUpdate(u) {
+  {
+    const uu = u;
+    const u2 = uu;
+    const st = document.getElementById('hf-status');
+    const dot = document.getElementById('hf-dot');
+    const think = document.getElementById('hf-think');
+    if (think && u2.thought !== undefined) think.textContent = u2.thought;
+    if (think) think.classList.toggle('live', !!u2.thinking);
+    if (u2.transcript !== undefined && st) {
+      st.textContent = u2.isFinal ? `Heard: "${u2.transcript}"` : u2.transcript || 'Listening…';
+    }
+    if (u2.plan !== undefined && st && u2.plan) st.textContent = u2.plan;
+    if (u2.status !== undefined && st) st.textContent = u2.status;
+    if (u2.verification !== undefined && st && u2.verification) st.textContent = u2.verification;
+    // Terminal result (verification present, or a settled status) must
+    // ALWAYS release the mic — otherwise the button stays a stop square
+    // after the first command and "tap to speak" becomes "tap to stop".
+    const terminal =
+      u2.verification !== undefined ||
+      /verified|blocked|failed|interrupted|stopped|\bdone\b/i.test(u2.status || '');
+    const working =
+      u2.working ??
+      (terminal
+        ? false
+        : u2.showStop || (u2.status && !/idle|need help|interrupt/i.test(u2.status)));
+    if (dot) dot.classList.toggle('busy', !!working || !!u2.showMic);
+    if (u2.showMic) setMic('listening');
+    else if (working) setMic('working');
+    else setMic('idle');
+  }
+}

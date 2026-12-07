@@ -4,9 +4,13 @@
  * Thinking lives in loop.ts (ReAct); hands live in tools.ts.
  */
 import { runChain } from './loop.js';
-import { updateHud } from './hud.js';
-import { transcribeAudio, validateKey } from './llm.js';
+import { lastHudFor, updateHud } from './hud.js';
+import { hasLLM, transcribeAudio, validateKey } from './llm.js';
 const queue = [];
+/** One command may not run forever: a demo must never stare at "Planning…". */
+const COMMAND_DEADLINE_MS = 45000;
+/** Controllers we aborted ourselves at the deadline — not the user's Stop. */
+const deadlineAborts = new WeakSet();
 let running = false;
 let currentAbort = new AbortController();
 // the controller of the command actually executing — "stop" aborts THIS,
@@ -32,9 +36,14 @@ function pumpQueue() {
       while (queue.length) {
         const item = queue.shift();
         runningController = item.controller;
+        const deadline = setTimeout(() => {
+          deadlineAborts.add(item.controller);
+          item.controller.abort();
+        }, COMMAND_DEADLINE_MS);
         try {
           await item.run();
         } finally {
+          clearTimeout(deadline);
           runningController = null;
         }
       }
@@ -44,13 +53,30 @@ function pumpQueue() {
   })();
 }
 /** Thin boundary: failures surface on the pill, aborts stay silent. */
-async function runCommand(transcript, signal, tabHint) {
+async function runCommand(transcript, controller, tabHint) {
+  const signal = controller.signal;
   try {
     const tabId = tabHint ?? (await getActiveTabId());
     if (!tabId) throw new Error('no active tab');
     await runChain(transcript, tabId, signal);
   } catch (e) {
-    if (e.name === 'AbortError') throw e;
+    if (e.name === 'AbortError' || signal.aborted) {
+      // deadline abort: end the run politely instead of throwing a red error
+      if (deadlineAborts.has(controller)) {
+        const tabId = tabHint ?? (await getActiveTabId());
+        if (tabId)
+          await updateHud(tabId, {
+            status: 'Stopped',
+            verification:
+              'That took longer than expected, so I stopped. Ask again — smaller steps work best.',
+            thinking: false,
+            showStop: false,
+            working: false,
+          });
+        return;
+      }
+      throw e;
+    }
     const msg = e instanceof Error ? e.message : String(e);
     console.error('[command] failed:', msg);
     const tabId = tabHint ?? (await getActiveTabId());
@@ -68,6 +94,12 @@ async function runCommand(transcript, signal, tabHint) {
 }
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
+    if (msg.type === 'hudState') {
+      // a fresh content script (after a navigation) asks what the run is doing
+      const tabId = typeof msg.tabId === 'number' ? msg.tabId : (sender?.tab?.id ?? null);
+      sendResponse({ update: tabId == null ? null : (lastHudFor(tabId) ?? null) });
+      return;
+    }
     if (msg.type === 'hud') {
       const tabId = await getActiveTabId();
       if (tabId) await updateHud(tabId, msg.update);
@@ -75,23 +107,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === 'hello') {
-      const data = await chrome.storage.local
-        .get(['apiKey', 'AISTUDIO_API_KEY', 'hfKeyOk'])
-        .catch(() => ({}));
-      const hasKey = !!(data.apiKey || data.AISTUDIO_API_KEY);
+      // one source of truth with getConfig: per-provider keys count too
+      const hasKey = await hasLLM().catch(() => false);
       // first contact with a saved-but-unverified key: probe once, cache it.
       // a dead key is the classic cause of "always planning, never doing".
-      let keyOk = data.hfKeyOk === true ? true : undefined;
-      if (hasKey && keyOk !== true) {
-        try {
-          await validateKey();
-          await chrome.storage.local.set({ hfKeyOk: true });
-          keyOk = true;
-        } catch {
-          keyOk = false;
+      let keyOk;
+      if (hasKey) {
+        const cached = await chrome.storage.local.get('hfKeyOk').catch(() => ({}));
+        keyOk = cached.hfKeyOk === true ? true : undefined;
+        if (keyOk !== true) {
+          try {
+            await validateKey();
+            await chrome.storage.local.set({ hfKeyOk: true });
+            keyOk = true;
+          } catch {
+            keyOk = false;
+          }
         }
       }
       sendResponse({ hasKey, keyOk });
+      return;
+    }
+    if (msg.type === 'configSaved') {
+      // popup saved → tell every open tab so its pill re-checks the key live
+      const tabs = await chrome.tabs.query({}).catch(() => []);
+      await Promise.all(
+        tabs.map((t) =>
+          t.id == null
+            ? Promise.resolve()
+            : chrome.tabs.sendMessage(t.id, { type: 'configSaved' }).catch(() => {}),
+        ),
+      );
+      sendResponse({ ok: true });
       return;
     }
     if (msg.type === 'speech' && msg.isFinal && msg.text) {
@@ -103,22 +150,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // the tab that issued the command keeps it — switching tabs while the
       // agent thinks must never redirect the action to a different page
       const fromTab = sender?.tab?.id ?? null;
-      // interrupt ONLY when the command leads with a stop phrase — "search
-      // for wait times" or "cancel that comment later" are real commands
-      const isStop = /^\s*(please\s+)?(stop|cancel|abort|wait|hold on|never ?mind)\b/i.test(text);
+      // interrupt ONLY when the command is a bare stop or an action-led
+      // follow-up — "search for wait times" / "cancel that comment later" are
+      // real commands, not stops.
+      const stopMatch = text.match(
+        /^\s*(?:please\s+)?(?:stop|cancel|abort|wait|hold on|never ?mind)\b/i,
+      );
+      const followUp = stopMatch
+        ? text
+            .slice(stopMatch[0].length)
+            .replace(/^[—\-:,]+/, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        : '';
+      const filler = /^(?:that|it|this|now|please)\b[.!]*$/i.test(followUp);
+      const newIntentMatch = followUp.match(/^actually[,:]?\s*(.+)/i);
+      const newIntent = (newIntentMatch ? newIntentMatch[1] : followUp).trim();
+      const isStop =
+        !!stopMatch &&
+        (!followUp ||
+          filler ||
+          /^(?:actually[,:]?\s*)?(?:open|go to|goto|visit|navigate|search|look up|google|find|play|watch|click|press|tap|fill|type|enter|write|set|change|scroll|pause|mute|comment|like|subscribe|remember|forget|clear|list|show|add|remove|save|delete|switch|use)\b/i.test(
+            followUp,
+          ));
       if (isStop) {
-        const m = text.match(/actually[,:]?\s*(.+)/i);
-        const newIntent = m
-          ? m[1].trim()
-          : text
-              .replace(/^\s*(please\s+)?(stop|cancel|abort|wait|hold on|never ?mind)\b/i, '')
-              .replace(/[—\-:,]+/g, ' ')
-              .trim();
         (runningController ?? currentAbort).abort();
         queue.length = 0;
         // fresh controller — the old signal stays aborted forever
         currentAbort = new AbortController();
-        const freshSignal = currentAbort.signal;
         const tabId = fromTab ?? (await getActiveTabId());
         if (tabId)
           await updateHud(tabId, {
@@ -127,13 +186,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             showStop: false,
             working: false,
           });
-        if (!newIntent || newIntent.length < 3) {
+        if (!newIntent || filler || newIntent.length < 3) {
           sendResponse({ interrupted: true });
           return;
         }
         // enqueue new intent on the fresh signal, not the aborted one
         queue.push({
-          run: () => runCommand(newIntent, freshSignal, fromTab).catch(() => {}),
+          run: () => runCommand(newIntent, currentAbort, fromTab).catch(() => {}),
           controller: currentAbort,
         });
       } else {
@@ -142,7 +201,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const controller = currentAbort;
         // errors already surface on the pill via runCommand's boundary — stay silent here
         queue.push({
-          run: () => runCommand(text, signal, fromTab).catch(() => {}),
+          run: () => runCommand(text, controller, fromTab).catch(() => {}),
           controller,
         });
       }
@@ -185,7 +244,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const signal = currentAbort.signal;
           const controller = currentAbort;
           queue.push({
-            run: () => runCommand(text, signal, fromTab).catch(() => {}),
+            run: () => runCommand(text, controller, fromTab).catch(() => {}),
             controller,
           });
           pumpQueue();

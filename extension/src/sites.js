@@ -64,7 +64,7 @@ async function probeSite(slug) {
   const url = `https://${slug.toLowerCase()}.com`;
   try {
     const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 5000);
+    const t = setTimeout(() => ctl.abort(), 1500);
     await fetch(url, { method: 'HEAD', signal: ctl.signal });
     clearTimeout(t);
     return url;

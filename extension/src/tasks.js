@@ -14,7 +14,10 @@ export function splitGoal(goal) {
   const clean = goal.trim().replace(/[.?!]+$/, '');
   let parts = clean
     .split(STRONG_SEP)
-    .map((s) => s.trim())
+    // ", then open X" splits on the comma first, leaving a dangling "then";
+    // without this the part fails the verb test and the whole command collapses
+    // into ONE task (so everything after the first navigation silently vanished)
+    .map((s) => s.replace(/^(?:and then|then|after that|followed by|next|finally)\s+/i, '').trim())
     .filter((s) => s.length > 1);
   if (parts.length < 2 && /\band\b/i.test(clean)) {
     const sides = clean

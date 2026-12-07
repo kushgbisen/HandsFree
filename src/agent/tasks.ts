@@ -1,3 +1,5 @@
+import { resolveSiteAlias } from './sites.js';
+
 const SITES: Record<string, string> = {
   google: 'https://www.google.com/',
   youtube: 'https://www.youtube.com/',
@@ -32,18 +34,29 @@ export function splitGoal(goal: string): string[] {
   );
 }
 
+/** Resolve a site name/URL to a URL: user alias -> built-in -> URL -> localhost -> domain. */
+export function resolveUrl(name: string): string | null {
+  const clean = name
+    .replace(/\s+(?:official\s+)?(?:website|site|page)$/i, '')
+    .replace(/[.!]+$/, '')
+    .trim();
+  const site = resolveSiteAlias(clean) ?? SITES[clean.toLowerCase()];
+  if (site) return site;
+  if (/^https?:\/\/\S+$/i.test(clean)) return clean;
+  if (/^localhost(?::\d+)?(?:\/\S*)?$/i.test(clean)) return `http://${clean}`;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/\S*)?$/i.test(clean)) return `https://${clean}`;
+  return null;
+}
+
 /** Only unambiguous site/URL goals take the zero-model fast path. */
 export function directTarget(goal: string): string | null {
   const match = goal.match(/^(?:please\s+)?(?:open|go to|visit|navigate to)\s+(.+?)\s*$/i);
   if (!match) return null;
-  const name = match[1]
-    .replace(/\s+(?:official\s+)?(?:website|site|page)$/i, '')
-    .replace(/[.!]+$/, '')
-    .trim();
-  const site = SITES[name.toLowerCase()];
-  if (site) return site;
-  if (/^https?:\/\/\S+$/i.test(name)) return name;
-  if (/^localhost(?::\d+)?(?:\/\S*)?$/i.test(name)) return `http://${name}`;
-  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/\S*)?$/i.test(name)) return `https://${name}`;
-  return null;
+  return resolveUrl(match[1]);
+}
+
+/** "login to LMS" / "sign in to site" -> site name, or null. */
+export function loginGoal(goal: string): string | null {
+  const match = goal.match(/^(?:please\s+)?(?:log\s?in|sign\s?in)(?:\s+to)?\s+(.+?)\s*$/i);
+  return match ? match[1].trim() : null;
 }

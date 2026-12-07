@@ -3,7 +3,6 @@ import { createServer } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { chromium, type Browser } from 'playwright';
 import { listenAvailable } from '../src/startup.js';
 
 test(
@@ -60,9 +59,7 @@ test(
       );
     });
     const fixturePort = await listenAvailable(fixture, 0);
-    let clientBrowser: Browser | undefined;
     t.after(async () => {
-      await clientBrowser?.close();
       if (child && child.exitCode === null && child.signalCode === null) {
         const exited = once(child, 'exit');
         child.kill('SIGTERM');
@@ -120,22 +117,14 @@ test(
     const state = await fetch(address + '/state').then((r) => r.json());
     assert.equal(state.status, 'Verified');
     assert.equal(state.timings.modelCalls, 1);
-    try {
-      clientBrowser = await chromium.launch({ headless: true });
-    } catch {
-      clientBrowser = await chromium.launch({ headless: true, channel: 'chrome' });
-    }
-    const client = await clientBrowser.newPage();
-    await client.goto(address);
-    await client.locator('#cmd').fill('search for cats');
-    await client.locator('#go').click();
-    await client.waitForFunction(
-      () => document.getElementById('status')?.textContent === 'Verified',
-      undefined,
-      { timeout: 10000 },
-    );
-    assert.match((await client.locator('#result').textContent()) ?? '', /Results loaded/);
-    assert.match((await client.locator('#timings').textContent()) ?? '', /1 calls/);
+    // The localhost landing page is gone; the service surface is state + trace.
+    assert.equal((await fetch(address + '/')).status, 404);
+    const trace = (await fetch(address + '/trace').then((r) => r.json())) as {
+      entries: Array<{ entry: { kind: string } }>;
+    };
+    const kinds = trace.entries.map((entry) => entry.entry.kind);
+    assert.ok(kinds.includes('observe'), kinds.join(','));
+    assert.ok(kinds.includes('finish'), kinds.join(','));
     const malformed = await fetch(address + '/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -151,7 +140,7 @@ test(
     assert.equal((await command('stop')).interrupted, true);
     assert.equal((await slow).interrupted, true);
     assert.ok(Date.now() - stoppedAt < 1000, 'interrupt should not wait for the model response');
-    assert.deepEqual(submittedQueries, ['cats', 'cats']);
+    assert.deepEqual(submittedQueries, ['cats']);
     const navigating = command(`open http://localhost:${fixturePort}/slow-page`);
     while (!slowNavigation) await new Promise((resolve) => setTimeout(resolve, 20));
     const navStoppedAt = Date.now();
@@ -163,6 +152,6 @@ test(
     );
     const next = await command('search for dogs');
     assert.equal(next.success, true);
-    assert.deepEqual(submittedQueries, ['cats', 'cats', 'dogs']);
+    assert.deepEqual(submittedQueries, ['cats', 'dogs']);
   },
 );

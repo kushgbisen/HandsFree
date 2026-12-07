@@ -3,19 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "HandsFree — voice-controlled browser automation",
+  "description": "HandsFree \u2014 voice-controlled browser automation",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "demo": "tsx src/demo.ts",
+    "preflight": "node --import tsx setup/preflight.mts",
     "build": "tsc -p tsconfig.json && node setup/build.mjs",
     "start": "node dist/server.js",
     "build:extension": "tsc -p extension/tsconfig.json && prettier --write \"extension/src/*.js\"",
     "typecheck": "tsc --noEmit",
     "typecheck:extension": "tsc -p extension/tsconfig.json --noEmit",
     "test": "npm run build:extension && node --test tests/extension.test.js && npm run test:server",
-    "test:server": "node --import tsx --test tests/server.test.ts tests/agent.test.ts tests/http.test.ts",
+    "test:server": "node --import tsx --test tests/server.test.ts tests/agent.test.ts tests/http.test.ts tests/memory.test.ts tests/sites.test.ts tests/credentials.test.ts",
     "lint": "eslint .",
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
@@ -25,6 +27,7 @@
   "dependencies": {
     "@browserbasehq/stagehand": "^4.0.2",
     "@google/generative-ai": "^0.24.1",
+    "@huggingface/transformers": "^4.3.2",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "openai": "^4.52.0",

@@ -18,10 +18,11 @@ import { ACTOR_SYSTEM, extractJson, validateStep } from './prompts.js';
 import { callLLM, hasLLM, streamLLM } from './llm.js';
 import { matchOpenGoal, resolveSite } from './sites.js';
 import { splitGoal } from './tasks.js';
-const MAX_STEPS = 5;
+const MAX_STEPS = 12; // was 5 — replies/forms need open→act→confirm, not 5 clicks
+const NO_PROGRESS_LIMIT = 2; // fires on the 3rd identical action, DOM unchanged
 const SHORTLIST = 15;
-const MODEL_TIMEOUT = 12000;
-const FALLBACK_TIMEOUT = 8000;
+const MODEL_TIMEOUT = 12000; // generous: a slow model must still finish a decision
+const FALLBACK_TIMEOUT = 10000;
 const MAX_ACT_FAILURES = 2;
 const fmt = (ms) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
 /** A timeout that really aborts the request — no orphan streams, plus user abort. */
@@ -91,6 +92,26 @@ function rankForGoal(goal, candidates) {
   scored.sort((a, b) => b.s - a.s);
   return { ranked: scored.map((x) => x.c), best: scored.length ? scored[0].s : 0 };
 }
+/**
+ * Relevant controls AND the head of the page, presented in page order.
+ * Pure relevance ranking hid the first rows on list pages (inbox, results),
+ * so "reply to the first email" could not resolve: the row was never shown.
+ */
+function pickShortlist(goal, candidates, limit) {
+  const { ranked } = rankForGoal(goal, candidates);
+  const picked = new Map();
+  for (const c of ranked.slice(0, limit)) picked.set(c.id, c);
+  const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
+  const head = [...candidates].sort(byOrder).slice(0, Math.ceil(limit / 2));
+  for (const c of head) picked.set(c.id, c);
+  return [...picked.values()].sort(byOrder).slice(0, limit + Math.ceil(limit / 2));
+}
+/** Long pages keep the useful content at the tail (thread body, results), so sample both ends. */
+function headTail(text, head = 2600, tail = 1400) {
+  // a typical page fits whole (books: 1.8k, HN: 3.8k) — only long pages are cut
+  if (text.length <= head + tail) return text;
+  return `${text.slice(0, head)} … ${text.slice(-tail)}`;
+}
 function throwIfAborted(signal) {
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 }
@@ -122,6 +143,14 @@ function searchQueryOf(url) {
  */
 function localVerify(goal, url, startUrl, acted) {
   if (!url || !acted || url === startUrl) return null;
+  // A URL/click proves NAVIGATION, not an ANSWER. Goals that ask for a report
+  // must keep running so the agent actually reads the page and answers.
+  if (
+    /\b(tell|report|say|what|which|who|whom|whose|summari[sz]e|explain|how many|how much)\b/i.test(
+      goal,
+    )
+  )
+    return null;
   const q = searchQueryOf(url);
   if (q && /search|look up|google/i.test(goal)) {
     const query = goal
@@ -162,9 +191,10 @@ async function modelStep(
     `Goal: "${goal}"\nPage: ${title} <${url}>\n` +
     `History:\n${history.length ? history.map((h) => `- ${h}`).join('\n') : '(none yet)'}\n` +
     `Confirmed values/page changes: ${JSON.stringify(evidence)}\n` +
-    `Page headings/messages: ${JSON.stringify(context)}\n` +
+    `Page headings/messages: ${JSON.stringify({ headings: context.headings, messages: context.messages })}\n` +
+    `Page text (main region): ${context.text ? headTail(context.text) : '(none)'}\n` +
     (lastError ? `Last error: ${lastError}\n` : '') +
-    `Controls (best first):\n${JSON.stringify(
+    `Controls (page order):\n${JSON.stringify(
       shown.map((c) => ({
         id: c.id,
         role: c.role,
@@ -180,7 +210,7 @@ async function modelStep(
   let last = 0;
   const onDelta = (delta) => {
     const now = Date.now();
-    if (now - last > 150) {
+    if (now - last > 300) {
       last = now;
       updateHud(tabId, { thought: delta.slice(0, 140), thinking: true }).catch(() => {});
     }
@@ -194,6 +224,10 @@ async function modelStep(
     if (signal.aborted || e.status) throw e;
     // transport trouble (timeout, dropped stream) → one non-stream retry
     await updateHud(tabId, { thinking: false }).catch(() => {});
+    if (e?.message?.includes('signal timed out'))
+      throw new Error(
+        'the model took longer than 12s to decide — pick a faster model in the popup (gemini-3.x-flash-lite or glm-5.3-flash)',
+      );
     text = await callLLM(ACTOR_SYSTEM, user, stepSignal(signal, FALLBACK_TIMEOUT));
   }
   await updateHud(tabId, { thinking: false }).catch(() => {});
@@ -237,26 +271,66 @@ function matchQualityGoal(goal) {
   const m = goal.match(/(2160|1440|1080|720|480|360|240|144)/);
   return { matched: true, pixels: m ? parseInt(m[1], 10) : null };
 }
-/** No-key degraded mode: one crude act, then done. A rule, not intelligence. */
+/** No-key degraded mode: a few deterministic commands. A rule, not intelligence. */
 async function fallbackStep(goal, tabId, shortlist, signal) {
-  const top = shortlist[0];
-  await highlightTab(tabId, top.selector, top.id).catch(() => {});
-  let value;
-  if (top.method === 'fill') {
-    const m = goal.match(/ with (.+)$/i);
-    value = m ? m[1].trim().replace(/[.?!'"]+$/, '') : undefined;
+  const search = goal.match(/^(?:search(?: for)?|look up|google)\s+(.+)$/i);
+  const fill = goal.match(/^(?:fill|type(?: into)?)\s+(.+?)\s+with\s+(.+)$/i);
+  const click = goal.match(/^(?:click|tap|press)(?: on)?\s+(.+)$/i);
+  if (search) {
+    const query = search[1].replace(/^"|"$/g, '').trim();
+    const field =
+      shortlist.find(
+        (c) => c.role === 'searchbox' || (c.method === 'fill' && /search/i.test(c.name ?? '')),
+      ) ?? shortlist.find((c) => c.method === 'fill');
+    if (!field) throw new Error('Basic mode: no search box found on this page');
+    await highlightTab(tabId, field.selector, field.id).catch(() => {});
+    throwIfAborted(signal);
+    await actOn(tabId, field, 'fill', query);
+    await pressEnterKey(tabId, field.selector, field.id);
+    await updateHud(tabId, {
+      verification: `searched for "${query}" — set a key for smart mode`,
+      status: 'Unverified',
+      thinking: false,
+      showStop: false,
+      working: false,
+    });
+    return;
   }
+  const name = fill?.[1] ?? click?.[1];
+  const target = name
+    ? shortlist.find((c) =>
+        (c.name ?? c.description ?? '').toLowerCase().includes(name.toLowerCase()),
+      )
+    : shortlist[0];
+  if (!target) throw new Error('Basic mode: no matching control found');
+  await highlightTab(tabId, target.selector, target.id).catch(() => {});
   throwIfAborted(signal);
-  if (top.method === 'fill' && value === undefined)
-    throw new Error('Basic mode needs an explicit "fill field with value" command');
-  await actOn(tabId, top, top.method === 'fill' ? 'fill' : 'click', value);
-  await updateHud(tabId, {
-    verification: `basic mode: acted on ${top.description} — set a key for smart mode`,
-    status: 'Unverified',
-    thinking: false,
-    showStop: false,
-    working: false,
-  });
+  if (fill) {
+    if (target.method !== 'fill') throw new Error('Basic mode: that control is not a text field');
+    await actOn(tabId, target, 'fill', fill[2].replace(/^"|"$/g, '').trim());
+    await updateHud(tabId, {
+      verification: `filled ${target.description} — set a key for smart mode`,
+      status: 'Unverified',
+      thinking: false,
+      showStop: false,
+      working: false,
+    });
+    return;
+  }
+  if (click || target.method === 'click') {
+    await actOn(tabId, target, 'click');
+    await updateHud(tabId, {
+      verification: `clicked ${target.description} — set a key for smart mode`,
+      status: 'Unverified',
+      thinking: false,
+      showStop: false,
+      working: false,
+    });
+    return;
+  }
+  throw new Error(
+    'Basic mode needs an explicit "fill <field> with <value>" or "click <name>" command',
+  );
 }
 function normalizeEvidence(text) {
   return text.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -267,6 +341,8 @@ function completionEvidenceMatches(quote, meta, candidates, context, evidence) {
     meta.title,
     ...context.headings,
     ...context.messages,
+    // the model can now see page text — quoting it must count as real evidence
+    context.text ?? '',
     ...evidence,
     ...candidates
       .filter((c) => !c.sensitive)
@@ -315,7 +391,7 @@ async function execAction(tabId, step, shortlist, signal, history, evidence, tag
     thought: step.thought,
     thinking: false,
   });
-  await highlightTab(tabId, target.selector, target.id).catch(() => {}); // cosmetic — never fatal
+  void highlightTab(tabId, target.selector, target.id).catch(() => {}); // cosmetic — never on the critical path
   throwIfAborted(signal);
   if (action.tool === 'click') {
     const result = await actOn(tabId, target, 'click');
@@ -335,6 +411,12 @@ async function execAction(tabId, step, shortlist, signal, history, evidence, tag
         ? `${target.description}: value confirmed (redacted)`
         : `${target.description}: requested value "${action.value}" confirmed`,
     );
+    if (action.submit) {
+      // submit here, while we still hold the exact element: a re-observed index
+      // can point at an autocomplete suggestion and miss the box entirely
+      const pressed = await pressEnterKey(tabId, target.selector, target.id);
+      history.push(`submitted ${target.description}: ${JSON.stringify(pressed)}`);
+    }
     return;
   }
   // pressEnter — same highlight+status-first treatment as every other act
@@ -384,6 +466,8 @@ export async function runGoal(goal, tabId, signal) {
   let phase = '';
   let actFailures = 0;
   let prevMeta = startMeta;
+  let lastSignature = '';
+  let noProgress = 0;
   for (let step = 0; step < MAX_STEPS; step++) {
     throwIfAborted(signal);
     const tag = step > 0 ? `Step ${step + 1} — ` : '';
@@ -417,8 +501,8 @@ export async function runGoal(goal, tabId, signal) {
     const tScan = Date.now();
     const { candidates, context } = await observePage(tabId);
     const scanMs = Date.now() - tScan;
-    const { ranked } = rankForGoal(goal, candidates);
-    const shortlist = ranked.slice(0, SHORTLIST);
+    const shortlist = pickShortlist(goal, candidates, SHORTLIST);
+    // ids follow PAGE ORDER so "first"/"second"/"next" mean what the user means
     const shown = shortlist.map((c, i) => ({ ...c, id: i }));
     await updateHud(tabId, {
       status: `${tag}Planning...`,
@@ -436,6 +520,7 @@ export async function runGoal(goal, tabId, signal) {
     }
     // one validated decision (up to 2 invalid retries, then the step fails)
     let invalid = 0;
+    let badEvidence = 0;
     let decided = null;
     let thinkMs = 0;
     for (;;) {
@@ -464,8 +549,29 @@ export async function runGoal(goal, tabId, signal) {
         v.step.outcome === 'success' &&
         !completionEvidenceMatches(v.step.evidence ?? '', meta, candidates, context, evidence)
       ) {
+        // A bad quote is a grounding problem, not a malformed action: give it
+        // its own budget and let the model keep working, with a hint it can copy.
+        if (++badEvidence > 2) {
+          await updateHud(tabId, {
+            status: 'Failed',
+            verification: 'could not ground the answer in the page it read',
+            thought: history.join(' → ') || 'no page evidence matched the answer',
+            thinking: false,
+            showStop: false,
+            working: false,
+          }).catch(() => {});
+          return {
+            ok: false,
+            outcome: 'failed',
+            note: `the model answered but could not quote that answer from the page (${badEvidence} quotes rejected) — the page text it saw did not contain it`,
+          };
+        }
+        const hint = [context.headings[0], context.text?.slice(0, 120), candidates[0]?.name]
+          .filter(Boolean)
+          .join(' | ');
         lastError =
-          'success evidence was not found on the page; quote an actual observed result or continue acting';
+          `success evidence was not found on the page. Copy an exact quote from what you were shown` +
+          `${hint ? `, for example: "${hint}"` : ''} — or keep acting toward the goal.`;
       } else if (v.ok) {
         decided = v.step;
         break;
@@ -490,6 +596,37 @@ export async function runGoal(goal, tabId, signal) {
       return { ok: success, outcome, note: decided.reason };
     }
     lastError = '';
+    badEvidence = 0;
+    const domPrint = [
+      candidates.length,
+      candidates
+        .slice(0, 10)
+        .map((c) => c.name)
+        .join('|'),
+      (context.text ?? '').length,
+      context.messages.length,
+    ].join('~');
+    const signature = JSON.stringify([decided.action, meta.url, meta.title, domPrint]);
+    if (signature === lastSignature) noProgress++;
+    else {
+      lastSignature = signature;
+      noProgress = 0;
+    }
+    if (noProgress >= NO_PROGRESS_LIMIT) {
+      await updateHud(tabId, {
+        status: 'Failed',
+        verification: 'no progress — the page did not change after repeating that action',
+        thought: history.join(' → '),
+        thinking: false,
+        showStop: false,
+        working: false,
+      }).catch(() => {});
+      return {
+        ok: false,
+        outcome: 'failed',
+        note: `no progress: repeated the same action ${noProgress + 1}x and the page never changed`,
+      };
+    }
     const tAct = Date.now();
     try {
       await execAction(tabId, decided, shortlist, signal, history, evidence, tag);

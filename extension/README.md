@@ -6,18 +6,28 @@
 
 **Run mode:** Load unpacked in `chrome://extensions` to use this extension in your normal tab. The localhost server (`npm run dev`) provides a separate Playwright goal runner with local DOM observation, combined fill-and-submit, and live execution timings.
 
-## Unbiased AI / Pareto
+## Setup — toolbar popup
 
 After rebuilding, reload HandsFree in `chrome://extensions` and refresh your tabs.
-Open the toolbar popup, select **Unbiased AI — Pareto**, paste your key, click
-**Test**, then **Save**. The model is fixed to `pareto`; both streaming and regular
-chat use `https://api.unbiased.ai/v1/chat/completions`. The Test button makes a
-small completion request because Unbiased has no `/v1/models` endpoint.
+Open the toolbar popup: pick a provider, paste its key, click **Test**, then
+**Save**. The header pill switches from `BASIC` to `SMART`, and every open tab's
+on-page pill flips with it (no reload needed) — until a key is saved, commands
+run in deterministic basic mode.
 
-Extension settings live in `chrome.storage.local`, separately from the localhost
-server's `.env`. Pareto handles text/browser planning. Voice transcription uses
-your separately saved Gemini key: save a Google AI Studio key first if needed,
-then switch to Unbiased. Saving Pareto does not overwrite that Gemini key.
+Only two providers are supported:
+
+- **Google AI Studio — Gemini** (free key, also handles voice transcription)
+- **OpenCode Go** — one key for its model lineup (text-only)
+
+Keys persist **per provider** in `chrome.storage.local`: switching providers in
+the popup loads that provider's own saved key, and saving one provider never
+overwrites the other's. Installs still saved under a removed provider fall back
+to Gemini and ask you to re-save.
+
+**Voice key (Gemini):** AI Studio transcribes speech with its own key. OpenCode
+Go is text-only, so the popup shows a third card where you save a _separate_
+Gemini key for the mic. Saving your model key never touches that voice key, and
+vice versa.
 
 ## Reliable tool contract
 

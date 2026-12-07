@@ -3,280 +3,526 @@
   <head>
     <meta charset="utf-8" />
     <style>
+      :root {
+        --bg: #08090c;
+        --panel: #101218;
+        --panel-2: #0a0b0f;
+        --line: rgba(255, 255, 255, 0.07);
+        --line-strong: rgba(255, 255, 255, 0.12);
+        --text: #eef0f4;
+        --muted: #878fa1;
+        --faint: #5d6577;
+        --accent: #ffb020;
+        --accent-soft: rgba(255, 176, 32, 0.14);
+        --ok: #3ddc84;
+        --ok-soft: rgba(61, 220, 132, 0.1);
+        --err: #ff5c6a;
+      }
       * {
         box-sizing: border-box;
         margin: 0;
       }
       body {
-        width: 360px;
+        width: 384px;
+        margin: 0 auto;
         padding: 0;
         font:
           13px/1.5 system-ui,
           -apple-system,
+          'Segoe UI',
           sans-serif;
-        background: #0f1115;
-        color: #f2efe7;
+        color: var(--text);
+        background:
+          radial-gradient(130% 55% at 50% -8%, rgba(255, 176, 32, 0.16), transparent 62%),
+          radial-gradient(90% 40% at 90% 110%, rgba(61, 220, 132, 0.06), transparent 60%), var(--bg);
+        -webkit-font-smoothing: antialiased;
       }
       header {
         display: flex;
         align-items: center;
         gap: 10px;
-        padding: 12px 14px;
-        border-bottom: 1px solid #1e2228;
+        padding: 11px 15px;
+        border-bottom: 1px solid var(--line);
       }
-      header h1 {
-        font:
-          700 13px ui-monospace,
-          monospace;
-        letter-spacing: -0.02em;
-      }
-      header small {
-        margin-left: auto;
-        font-size: 11px;
-        color: #7a8696;
-      }
-      .dot {
-        width: 7px;
-        height: 7px;
-        background: #7a9e7e;
-        border-radius: 50%;
+      .logo {
+        width: 30px;
+        height: 30px;
+        border-radius: 9px;
+        background: linear-gradient(150deg, #ffc857, #f08a1d 70%);
+        color: #1a1206;
+        display: grid;
+        place-items: center;
         flex-shrink: 0;
+        box-shadow:
+          0 4px 14px rgba(255, 176, 32, 0.32),
+          inset 0 1px 0 rgba(255, 255, 255, 0.45);
       }
-      .dot.none {
-        background: #3a414d;
+      .brand h1 {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.15;
       }
-      .card {
-        margin: 12px 14px 0;
-        background: #171a20;
-        border: 1px solid #242a33;
-        border-radius: 12px;
-        padding: 12px;
+      .brand small {
+        font-size: 10px;
+        color: var(--faint);
+        letter-spacing: 0.04em;
       }
-      .card:last-of-type {
-        margin-bottom: 12px;
+      .pill {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 9px;
+        border-radius: 999px;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        border: 1px solid var(--line-strong);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--muted);
+        white-space: nowrap;
+        transition:
+          color 0.2s ease,
+          background 0.2s ease,
+          border-color 0.2s ease;
+      }
+      .pill-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #4a5261;
+        flex-shrink: 0;
+        transition:
+          background 0.2s ease,
+          box-shadow 0.2s ease;
+      }
+      .pill.smart {
+        border-color: rgba(61, 220, 132, 0.4);
+        background: var(--ok-soft);
+        color: #6fe7a5;
+      }
+      .pill.smart .pill-dot {
+        background: var(--ok);
+        box-shadow: 0 0 8px rgba(61, 220, 132, 0.9);
+      }
+      main {
+        padding: 10px 15px 0;
+      }
+      .panel {
+        background:
+          linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent 34%), var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        overflow: hidden;
+        box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+      }
+      .section {
+        padding: 12px 14px;
+      }
+      .section + .section {
+        border-top: 1px solid var(--line);
       }
       .step {
-        font-size: 11px;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 10.5px;
         font-weight: 700;
-        color: #ffb84d;
-        letter-spacing: 0.06em;
+        color: #c9cdd6;
+        letter-spacing: 0.13em;
         text-transform: uppercase;
-        margin-bottom: 8px;
+        margin-bottom: 9px;
+      }
+      .num {
+        width: 18px;
+        height: 18px;
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        background: var(--accent-soft);
+        border: 1px solid rgba(255, 176, 32, 0.35);
+        color: var(--accent);
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: 0;
+        flex-shrink: 0;
+      }
+      .tag {
+        margin-left: auto;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(255, 176, 32, 0.32);
+        color: var(--accent);
+        font-size: 9.5px;
+        letter-spacing: 0.08em;
+      }
+      .chip {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 62%;
+        padding: 3px 8px;
+        border-radius: 999px;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        text-transform: none;
+        background: var(--ok-soft);
+        border: 1px solid rgba(61, 220, 132, 0.3);
+        color: #9fe9c0;
+      }
+      .chip.none {
+        display: none;
+      }
+      .chip-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--ok);
+        box-shadow: 0 0 7px rgba(61, 220, 132, 0.85);
+        flex-shrink: 0;
+      }
+      .chip-text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       label {
         display: block;
-        font-size: 11px;
-        font-weight: 600;
-        color: #a8b0be;
-        margin: 8px 0 6px;
-        letter-spacing: 0.02em;
+        font-size: 10px;
+        font-weight: 700;
+        color: var(--faint);
+        margin: 8px 0 4px;
+        letter-spacing: 0.1em;
         text-transform: uppercase;
       }
       label:first-of-type {
         margin-top: 0;
       }
       .hint {
-        font-size: 11px;
-        color: #7a8696;
+        font-size: 11.5px;
+        color: var(--muted);
         line-height: 1.4;
-        margin-bottom: 4px;
+        margin-top: 6px;
       }
       .hint a {
-        color: #ffb84d;
+        color: var(--accent);
         text-decoration: none;
+        font-weight: 600;
       }
       .hint a:hover {
         text-decoration: underline;
       }
+      .hint.ok {
+        color: #6fe7a5;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .hint.ok::before {
+        content: '';
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--ok);
+        box-shadow: 0 0 6px rgba(61, 220, 132, 0.8);
+        flex-shrink: 0;
+      }
       select,
       input {
         width: 100%;
-        padding: 10px 12px;
-        background: #0f1115;
-        border: 1px solid #2a303c;
+        height: 38px;
+        padding: 0 12px;
+        background: var(--panel-2);
+        border: 1px solid var(--line-strong);
         border-radius: 10px;
-        color: #f2efe7;
-        font-size: 12px;
+        color: var(--text);
+        font-size: 13px;
+        transition:
+          border-color 0.15s ease,
+          box-shadow 0.15s ease;
       }
       select {
         cursor: pointer;
+        appearance: none;
+        -webkit-appearance: none;
+        padding-right: 32px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23878fa1' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 11px center;
       }
       input {
-        font-family: ui-monospace, monospace;
-        padding-right: 38px;
+        font-family: ui-monospace, 'SF Mono', monospace;
+        font-size: 12.5px;
+        letter-spacing: 0.01em;
+      }
+      input::placeholder {
+        color: #4b5265;
       }
       select:focus,
       input:focus {
         outline: none;
-        border-color: #ffb84d;
-        box-shadow: 0 0 0 3px rgba(255, 184, 77, 0.15);
+        border-color: rgba(255, 176, 32, 0.75);
+        box-shadow: 0 0 0 3px rgba(255, 176, 32, 0.16);
       }
       .input-row {
         position: relative;
         display: flex;
         align-items: center;
       }
+      .input-row input {
+        flex: 1;
+        min-width: 0;
+      }
       .eye {
         position: absolute;
-        right: 6px;
+        right: 5px;
         width: 28px;
         height: 28px;
         display: grid;
         place-items: center;
-        background: #1e2228;
-        border: 1px solid #2a303c;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--line);
         border-radius: 8px;
-        color: #a8b0be;
+        color: var(--muted);
         cursor: pointer;
-        font-size: 13px;
+        transition:
+          background 0.15s ease,
+          color 0.15s ease;
       }
       .eye:hover {
-        background: #242a33;
-        color: #f2efe7;
+        background: rgba(255, 255, 255, 0.1);
+        color: var(--text);
       }
       .btn-row {
         display: flex;
         gap: 8px;
-        margin-top: 10px;
+        margin-top: 9px;
       }
-      button#save {
+      button {
+        font:
+          600 13px/1 system-ui,
+          -apple-system,
+          sans-serif;
+        border-radius: 10px;
+        cursor: pointer;
+        transition:
+          transform 0.1s ease,
+          background 0.15s ease,
+          border-color 0.15s ease,
+          box-shadow 0.15s ease;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      button.primary {
         flex: 1;
-        padding: 11px;
-        background: #f2efe7;
-        color: #0f1115;
+        height: 38px;
+        background: linear-gradient(180deg, #fdfdfb, #e7e5df);
+        color: #0b0c10;
         border: 0;
-        border-radius: 10px;
-        font-weight: 700;
-        font-size: 13px;
-        cursor: pointer;
+        font-weight: 800;
+        letter-spacing: 0.01em;
+        box-shadow:
+          0 1px 0 rgba(255, 255, 255, 0.6) inset,
+          0 6px 18px rgba(0, 0, 0, 0.4);
       }
-      button#save:hover {
-        background: #fff;
+      button.primary:hover {
+        background: linear-gradient(180deg, #fff, #f0eee8);
       }
-      button#save.saved {
-        background: #7a9e7e;
-        color: #fff;
+      button.primary.saved {
+        background: linear-gradient(180deg, #48e08d, #2bb86c);
+        color: #04170d;
+        box-shadow:
+          0 1px 0 rgba(255, 255, 255, 0.35) inset,
+          0 6px 18px rgba(43, 184, 108, 0.3);
       }
-      button#test {
-        padding: 11px 14px;
-        background: transparent;
-        color: #f2efe7;
-        border: 1px solid #2a303c;
-        border-radius: 10px;
-        font-weight: 600;
-        font-size: 13px;
-        cursor: pointer;
+      button.ghost {
+        height: 38px;
+        padding: 0 15px;
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--text);
+        border: 1px solid var(--line-strong);
       }
-      button#test:hover {
-        border-color: #ffb84d;
+      button.ghost:hover {
+        border-color: rgba(255, 176, 32, 0.55);
+        background: rgba(255, 176, 32, 0.08);
       }
-      button#test:disabled {
-        opacity: 0.5;
+      button.ghost:disabled {
+        opacity: 0.45;
         cursor: default;
+        transform: none;
       }
-      #status {
+      #status,
+      #voiceStatus {
         margin-top: 8px;
-        font-size: 11px;
+        font-size: 11.5px;
         text-align: center;
-        min-height: 14px;
-        font-weight: 500;
+        font-weight: 600;
+        color: var(--muted);
       }
-      #status.ok {
-        color: #7a9e7e;
-      }
-      #status.err {
-        color: #e84855;
-      }
-      .badge {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-top: 10px;
-        padding: 8px 10px;
-        background: #0f1115;
-        border: 1px solid #242a33;
-        border-radius: 8px;
-        font-size: 11px;
-      }
-      .badge.none {
+      #status:empty,
+      #voiceStatus:empty {
         display: none;
       }
-      .badge-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: #7a9e7e;
-        flex-shrink: 0;
+      #status.ok,
+      #voiceStatus.ok {
+        color: #6fe7a5;
       }
-      .badge-text {
-        color: #a8b0be;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+      #status.err,
+      #voiceStatus.err {
+        color: var(--err);
+      }
+      [hidden] {
+        display: none !important;
       }
       footer {
-        padding: 10px 14px 14px;
+        padding: 8px 15px 11px;
         text-align: center;
-        font-size: 11px;
-        color: #5a6474;
+        font-size: 10.5px;
+        color: var(--faint);
+        letter-spacing: 0.02em;
+      }
+      footer code {
+        color: var(--muted);
+        font-size: 10px;
+      }
+      /* opened as a full tab instead of the toolbar popup → center the card */
+      @media (min-width: 500px) {
+        body {
+          margin: 48px auto;
+          width: 384px;
+          border: 1px solid var(--line);
+          border-radius: 18px;
+          overflow: hidden;
+          box-shadow: 0 32px 80px rgba(0, 0, 0, 0.6);
+        }
       }
     </style>
   </head>
   <body>
     <header>
-      <span id="dot" class="dot none"></span>
-      <h1>HandsFree</h1>
-      <small>voice control</small>
+      <span class="logo" aria-hidden="true">
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="9" y="2" width="6" height="12" rx="3" />
+          <path d="M5 10v1a7 7 0 0 0 14 0v-1" />
+          <line x1="12" y1="18" x2="12" y2="22" />
+        </svg>
+      </span>
+      <div class="brand">
+        <h1>HandsFree</h1>
+        <small>voice control for your browser</small>
+      </div>
+      <span id="modePill" class="pill">
+        <span class="pill-dot"></span>
+        <span id="modeText">Basic</span>
+      </span>
     </header>
 
-    <div class="card">
-      <div class="step">1 · Provider &amp; model</div>
-      <label for="provider">Provider</label>
-      <select id="provider">
-        <option value="aistudio">Google AI Studio — free Gemini</option>
-        <option value="openrouter">OpenRouter — many models, one key</option>
-        <option value="deepseek">DeepSeek</option>
-        <option value="openai">OpenAI</option>
-        <option value="unbiased">Unbiased AI — Pareto</option>
-      </select>
-      <label for="model">Model</label>
-      <input id="model" autocomplete="off" spellcheck="false" />
-      <div class="hint" id="modelHint"></div>
-    </div>
+    <main>
+      <div class="panel">
+        <section class="section">
+          <div class="step"><span class="num">1</span> Model</div>
+          <label for="provider">Provider</label>
+          <select id="provider">
+            <option value="aistudio">Google AI Studio — Gemini (free)</option>
+            <option value="opencode">OpenCode Go — one key, every model</option>
+          </select>
+          <label for="model">Model</label>
+          <select id="model" aria-label="Model"></select>
+          <div class="hint" id="modelHint"></div>
+          <div class="hint ok" id="voiceNote" hidden></div>
+        </section>
 
-    <div class="card">
-      <div class="step">2 · API key</div>
-      <div class="hint" id="keyHint"></div>
-      <div class="input-row">
-        <input id="key" type="password" autocomplete="off" spellcheck="false" />
-        <button class="eye" id="eye" title="Show/hide" aria-label="Show/hide">
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
-        </button>
-      </div>
-      <div class="btn-row">
-        <button id="save">Save</button>
-        <button id="test">Test</button>
-      </div>
-      <div id="status"></div>
-      <div id="badge" class="badge none">
-        <span class="badge-dot"></span>
-        <span id="badgeText" class="badge-text"></span>
-      </div>
-    </div>
+        <section class="section">
+          <div class="step">
+            <span class="num">2</span> API key
+            <span id="badge" class="chip none">
+              <span class="chip-dot"></span>
+              <span id="badgeText" class="chip-text"></span>
+            </span>
+          </div>
+          <div class="hint" id="keyHint" style="margin-top: 0"></div>
+          <div class="input-row" style="margin-top: 9px">
+            <input id="key" type="password" autocomplete="off" spellcheck="false" />
+            <button class="eye" id="eye" title="Show/hide" aria-label="Show/hide">
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+          </div>
+          <div class="btn-row">
+            <button id="save" class="primary">Save</button>
+            <button id="test" class="ghost">Test</button>
+          </div>
+          <div id="status"></div>
+        </section>
 
-    <footer>Key stays in <code>chrome.storage.local</code> — sent only to your provider.</footer>
+        <section class="section" id="voiceCard" hidden>
+          <div class="step">
+            <span class="num">3</span> Voice key
+            <span class="tag" style="margin-left: auto">Gemini</span>
+          </div>
+          <div class="hint" id="voiceHint" style="margin-top: 0">
+            Text-only — voice needs a separate Gemini key.
+          </div>
+          <div class="btn-row" style="margin-top: 9px">
+            <div class="input-row" style="flex: 1">
+              <input
+                id="voiceKey"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="AIza…"
+              />
+              <button class="eye" id="voiceEye" title="Show/hide" aria-label="Show/hide">
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+            <button id="voiceSave" class="primary" style="flex: none; padding: 0 16px">Save</button>
+            <button id="voiceTest" class="ghost">Test</button>
+          </div>
+          <div id="voiceStatus"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer>Keys stay in <code>chrome.storage.local</code> — sent only to your provider.</footer>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

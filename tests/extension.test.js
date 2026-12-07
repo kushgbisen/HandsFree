@@ -4,10 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { actOn, navigateTab } from '../extension/src/tools.js';
 import { runChain, runGoal } from '../extension/src/loop.js';
+import { splitGoal } from '../extension/src/tasks.js';
 import { validateStep } from '../extension/src/prompts.js';
 import {
   callLLM,
   getConfig,
+  modelWasMigrated,
+  resolveModel,
   streamLLM,
   transcribeAudio,
   validateKey,
@@ -95,7 +98,15 @@ function agentMocks({ candidates = [], context = { headings: [], messages: [] } 
       sendMessage: async (_id, msg) => {
         if (msg.type === 'observe') return { candidates, context };
         if (msg.type === 'hud') hud.push(msg.update);
-        if (msg.type === 'act' || msg.type === 'pressEnter') actions.push(msg);
+        if (msg.type === 'act' || msg.type === 'pressEnter') {
+          actions.push(msg);
+          return {
+            ok: true,
+            tool: msg.tool ?? msg.type,
+            targetId: msg.candidate?.id,
+            valueMatches: msg.tool === 'fill' ? true : undefined,
+          };
+        }
         return { ok: true };
       },
     },
@@ -374,10 +385,10 @@ test('fabricated completion evidence is rejected', async () => {
     reason: 'Saved',
     evidence: 'Saved successfully',
   }));
-  await assert.rejects(
-    runGoal('save the form', 1, new AbortController().signal),
-    /evidence was not found/,
-  );
+  const result = await runGoal('save the form', 1, new AbortController().signal);
+  // a bad quote is a grounding problem, not a malformed action
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.note, /could not quote that answer from the page/);
   assert.equal(prompts.length, 3);
   assert.ok(!hud.some((u) => u.status === 'Verified'));
 });
@@ -397,6 +408,206 @@ test('a weak model receives a correction and can finish using observed evidence'
   const result = await runGoal('save the form', 1, new AbortController().signal);
   assert.equal(result.outcome, 'success');
   assert.equal(prompts.length, 2);
+});
+
+test('fill with submit searches in ONE decision without re-indexing', async (t) => {
+  const page = await fixture(
+    t,
+    '<form><input name="q" aria-label="Search"><button>Search</button></form>',
+  );
+  await page.evaluate(() => {
+    document.querySelector('form').onsubmit = (e) => {
+      e.preventDefault();
+      const q = document.querySelector('input[name="q"]').value;
+      history.pushState({}, '', `/results?q=${encodeURIComponent(q)}`);
+      document.title = `${q} — Search results`;
+    };
+  });
+  const hud = [];
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({ provider: 'aistudio', apiKey: 'fixture-key' }) } },
+    tabs: {
+      get: async () => ({ url: page.url(), title: await page.title(), status: 'complete' }),
+      sendMessage: async (_id, msg) => {
+        if (msg.type === 'hud') hud.push(msg.update);
+        return send(page, msg);
+      },
+    },
+  };
+  const prompts = model((n) => {
+    assert.equal(n, 1, 'a search must not need a second decision');
+    return { action: { tool: 'fill', index: 0, value: 'cats', submit: true } };
+  });
+  const result = await runGoal('search for cats', 1, new AbortController().signal);
+  assert.equal(result.outcome, 'success');
+  assert.equal(prompts.length, 1);
+  assert.match(result.note, /results for "cats"/);
+  assert.equal(new URL(page.url()).searchParams.get('q'), 'cats');
+});
+
+test('compound phrasing splits into real tasks, including comma+then', () => {
+  assert.deepEqual(splitGoal('open YouTube, then open the first video'), [
+    'open YouTube',
+    'open the first video',
+  ]);
+  assert.deepEqual(splitGoal('open YouTube then open the first video'), [
+    'open YouTube',
+    'open the first video',
+  ]);
+  assert.deepEqual(splitGoal('open YouTube, then open the first song, then comment nice video'), [
+    'open YouTube',
+    'open the first song',
+    'comment nice video',
+  ]);
+  assert.deepEqual(splitGoal('open the first song and comment nice video'), [
+    'open the first song',
+    'comment nice video',
+  ]);
+  // a comma INSIDE a value must not split when the remainder is not action-led
+  assert.deepEqual(splitGoal('fill name with Alice, Bob'), ['fill name with Alice, Bob']);
+});
+
+test('a repeated action only counts as no-progress when the page itself is unchanged', async (t) => {
+  // 1. same action, identical observation → stops as no progress
+  agentMocks({
+    candidates: [
+      {
+        id: 1,
+        description: 'button "Comment"',
+        name: 'Comment',
+        role: 'button',
+        method: 'click',
+        order: 0,
+      },
+    ],
+    context: { headings: [], messages: [] },
+  });
+  let prompts = model(() => ({ action: { tool: 'click', index: 0 } }));
+  let result = await runGoal('comment nice video', 1, new AbortController().signal);
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.note, /no progress/);
+  assert.equal(prompts.length, 3, 'guard fires on the 3rd identical action');
+
+  // 2. same action, but the page changed (an editor opened) → must keep going
+  let opened = false;
+  const page = await fixture(t, '<button id="c">Comment</button><div id="slot"></div>');
+  await page.evaluate(() => {
+    document.querySelector('#c').onclick = () => {
+      document.querySelector('#slot').innerHTML =
+        '<textarea aria-label="Add a comment"></textarea>';
+    };
+  });
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({ provider: 'aistudio', apiKey: 'k' }) } },
+    tabs: {
+      get: async () => ({ url: 'https://video.test/watch', title: 'Song', status: 'complete' }),
+      sendMessage: async (_id, msg) => {
+        if (msg.type === 'hud') return { ok: true };
+        const res = await send(page, msg);
+        if (msg.type === 'act') opened = true;
+        if (msg.type === 'observe' && opened)
+          res.candidates.push({
+            id: 99,
+            description: 'textbox "Add a comment"',
+            name: 'Add a comment',
+            role: 'textbox',
+            method: 'fill',
+            order: 1,
+          });
+        return res;
+      },
+    },
+  };
+  prompts = model((n) => {
+    if (n <= 2) return { action: { tool: 'click', index: 0 } }; // same action twice
+    return { done: true, outcome: 'blocked', reason: 'needs login' };
+  });
+  const second = await runGoal('comment nice video', 1, new AbortController().signal);
+  assert.equal(
+    second.outcome,
+    'blocked',
+    'the repeated click was allowed because the page changed',
+  );
+  assert.equal(prompts.length, 3);
+});
+
+test('the prompt carries page text and lists controls in page order', async () => {
+  const candidates = [
+    { id: 7, description: 'link "Inbox"', name: 'Inbox', role: 'link', method: 'click', order: 0 },
+    {
+      id: 9,
+      description: 'link "First email, Quarterly report"',
+      name: 'First email, Quarterly report',
+      role: 'link',
+      method: 'click',
+      order: 1,
+    },
+    {
+      id: 11,
+      description: 'link "Third email, Newsletter"',
+      name: 'Third email, Newsletter',
+      role: 'link',
+      method: 'click',
+      order: 2,
+    },
+  ];
+  agentMocks({
+    candidates,
+    context: { headings: ['Inbox'], messages: [], text: 'Quarterly report body text' },
+  });
+  const prompts = model((n, prompt) => {
+    if (n === 1) return { action: { tool: 'click', index: 1 } };
+    return {
+      done: true,
+      outcome: 'success',
+      reason: 'Opened it',
+      evidence: 'Quarterly report body text',
+    };
+  });
+  await runGoal('reply to the first email', 1, new AbortController().signal);
+  assert.match(prompts[0], /Page text \(main region\): Quarterly report body text/);
+  const controls = JSON.parse(prompts[0].split('Controls (page order):\n')[1]);
+  // page order, and the first rows survive even when a later row matches the words better
+  assert.deepEqual(
+    controls.map((c) => c.order),
+    [0, 1, 2],
+  );
+  assert.equal(controls[1].name, 'First email, Quarterly report');
+});
+
+test('repeating the same action on an unchanged page stops as no progress', async () => {
+  const candidates = [
+    {
+      id: 3,
+      description: 'button "Reply"',
+      name: 'Reply',
+      role: 'button',
+      method: 'click',
+      order: 0,
+    },
+  ];
+  const { hud } = agentMocks({ candidates, context: { headings: [], messages: [] } });
+  const prompts = model(() => ({ action: { tool: 'click', index: 0 } }));
+  const result = await runGoal('reply to the email', 1, new AbortController().signal);
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.note, /no progress/);
+  assert.ok(
+    prompts.length < 12,
+    `guard fired after ${prompts.length} decisions, not the whole budget`,
+  );
+  assert.match(hud.at(-1).verification, /did not change/);
+});
+
+test('a saved too-slow model is migrated to the fast default, a deliberate choice is kept', () => {
+  const stored = { provider: 'opencode', opencodeKey: 'k', model: 'deepseek-v4-pro' };
+  assert.equal(resolveModel(stored, 'opencode'), 'glm-5.3-flash');
+  assert.equal(modelWasMigrated(stored, 'opencode'), true);
+  // a model the user chose on purpose must survive
+  const chosen = { ...stored, model: 'claude-haiku-5-5' };
+  assert.equal(resolveModel(chosen, 'opencode'), 'claude-haiku-5-5');
+  assert.equal(modelWasMigrated(chosen, 'opencode'), false);
+  // no saved model → provider default
+  assert.equal(resolveModel({ provider: 'aistudio' }, 'aistudio'), 'gemini-3.1-flash-lite');
 });
 
 test('a two-decision model completes a real search form using the harness', async (t) => {
@@ -426,7 +637,7 @@ test('a two-decision model completes a real search form using the harness', asyn
   const prompts = model((n, prompt) => {
     if (n === 1) return { action: { tool: 'fill', index: 0, value: 'cats' } };
     assert.match(prompt, /"valueMatches":true/);
-    const controls = JSON.parse(prompt.split('Controls (best first):\n')[1]);
+    const controls = JSON.parse(prompt.split('Controls (page order):\n')[1]);
     assert.equal(controls[0].name, 'Search');
     assert.equal(controls[0].value, 'cats');
     return { action: { tool: 'pressEnter', index: 0 } };
@@ -438,63 +649,84 @@ test('a two-decision model completes a real search form using the harness', asyn
   assert.match(hud.at(-1).status, /Verified$/);
 });
 
-test('extension routes every OpenAI-compatible provider to its selected endpoint', async () => {
-  for (const [provider, baseUrl, modelName] of [
-    ['openrouter', 'https://openrouter.ai/api/v1', 'google/gemini-2.0-flash-exp:free'],
-    ['deepseek', 'https://api.deepseek.com', 'deepseek-chat'],
-    ['openai', 'https://api.openai.com/v1', 'gpt-4o-mini'],
-    ['unbiased', 'https://api.unbiased.ai/v1', 'pareto'],
-    ['generic', 'https://compat.handsfree.test/v1', 'gpt-4o-mini'],
-  ]) {
-    globalThis.chrome = {
-      storage: {
-        local: {
-          get: async () => ({
-            provider,
-            apiKey: 'stale-generic-key',
-            [`${provider}Key`]: 'fixture-provider-key',
-            aistudioKey: 'fixture-voice-key',
-            ...(provider === 'generic' ? { baseUrl } : {}),
-          }),
-        },
-      },
-    };
-    const config = await getConfig();
-    assert.equal(config.provider, provider);
-    globalThis.fetch = async (url, init) => {
-      assert.equal(url, `${baseUrl}/chat/completions`);
-      assert.equal(init.headers.Authorization, 'Bearer fixture-provider-key');
-      assert.equal(JSON.parse(init.body).model, modelName);
-      return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
-    };
-    assert.equal(await callLLM('system', 'user'), '{"ok":true}');
-  }
-});
-
-test('Pareto streaming decodes OpenAI deltas and key validation never probes /models', async () => {
+test('the extension routes Gemini and OpenCode to their own endpoints', async () => {
   globalThis.chrome = {
     storage: {
       local: {
         get: async () => ({
-          provider: 'unbiased',
-          apiKey: 'fixture-pareto-key',
-          model: 'wrong-model',
+          provider: 'opencode',
+          apiKey: 'fixture-opencode-key',
+          opencodeKey: 'fixture-opencode-key',
+          model: 'glm-5.3-flash',
+        }),
+      },
+    },
+  };
+  let config = await getConfig();
+  assert.equal(config.provider, 'opencode');
+  assert.equal(config.baseUrl, 'https://opencode.ai/inference/go/openai/v1');
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'https://opencode.ai/inference/go/openai/v1/chat/completions');
+    assert.equal(init.headers.Authorization, 'Bearer fixture-opencode-key');
+    assert.equal(init.headers['x-opencode-session'], 'handsfree');
+    assert.equal(JSON.parse(init.body).model, 'glm-5.3-flash');
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  };
+  assert.equal(await callLLM('system', 'user'), '{"ok":true}');
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async () => ({
+          provider: 'aistudio',
+          apiKey: 'fixture-gemini-key',
+          aistudioKey: 'fixture-gemini-key',
+          model: 'gemini-3.1-flash-lite',
+        }),
+      },
+    },
+  };
+  config = await getConfig();
+  assert.equal(config.provider, 'aistudio');
+  globalThis.fetch = async (url, init) => {
+    assert.ok(
+      url.startsWith(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=fixture-gemini-key',
+      ),
+    );
+    assert.equal(JSON.parse(init.body).generationConfig.temperature, 0.1);
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] });
+  };
+  assert.equal(await callLLM('system', 'user'), '{"ok":true}');
+});
+
+test('OpenCode streaming decodes OpenAI deltas and key validation never probes /models', async () => {
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async () => ({
+          provider: 'opencode',
+          apiKey: 'fixture-opencode-key',
+          model: 'glm-5.3-flash',
         }),
       },
     },
   };
   const updates = [];
   globalThis.fetch = async (url, init) => {
-    assert.equal(url, 'https://api.unbiased.ai/v1/chat/completions');
+    assert.equal(url, 'https://opencode.ai/inference/go/openai/v1/chat/completions');
     const body = JSON.parse(init.body);
-    assert.equal(body.model, 'pareto');
+    assert.equal(body.model, 'glm-5.3-flash');
     if (body.stream) {
+      assert.equal(init.headers['x-opencode-session'], 'handsfree');
       const chunks = ['{"ok":', 'true}'].map(
         (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
       );
       return new Response(chunks.join('') + 'data: [DONE]\n\n');
     }
-    assert.equal(body.max_tokens, 32);
+    // validation probe: a tiny completion, never GET /models
+    assert.equal(init.headers['x-opencode-session'], 'handsfree-test');
+    assert.equal(body.max_tokens, 8);
     return Response.json({ choices: [{ message: { content: 'OK' } }] });
   };
   assert.equal(await streamLLM('system', 'user', (text) => updates.push(text)), '{"ok":true}');
@@ -502,13 +734,14 @@ test('Pareto streaming decodes OpenAI deltas and key validation never probes /mo
   await validateKey();
 });
 
-test('Pareto voice uses only the separately saved Gemini credential', async () => {
+test('OpenCode voice uses only the separately saved Gemini credential', async () => {
   globalThis.chrome = {
     storage: {
       local: {
         get: async () => ({
-          provider: 'unbiased',
-          apiKey: 'fixture-pareto-key',
+          provider: 'opencode',
+          apiKey: 'fixture-opencode-key',
+          opencodeKey: 'fixture-opencode-key',
           aistudioKey: 'fixture-voice-key',
           aistudioModel: 'gemini-2.5-flash',
         }),
@@ -519,20 +752,20 @@ test('Pareto voice uses only the separately saved Gemini credential', async () =
     assert.ok(
       url.startsWith('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:'),
     );
-    assert.ok(!url.includes('fixture-pareto-key'));
-    assert.ok(!JSON.stringify(init).includes('fixture-pareto-key'));
+    assert.ok(!url.includes('fixture-opencode-key'));
+    assert.ok(!JSON.stringify(init).includes('fixture-opencode-key'));
     return Response.json({ candidates: [{ content: { parts: [{ text: 'open wikipedia' }] } }] });
   };
   assert.equal(await transcribeAudio('AA==', 'audio/webm'), 'open wikipedia');
   globalThis.chrome.storage.local.get = async () => ({
-    provider: 'unbiased',
-    apiKey: 'fixture-pareto-key',
+    provider: 'opencode',
+    apiKey: 'fixture-opencode-key',
   });
-  globalThis.fetch = async () => assert.fail('Pareto must not be called for unsupported audio');
+  globalThis.fetch = async () => assert.fail('OpenCode must not be called for unsupported audio');
   await assert.rejects(transcribeAudio('AA==', 'audio/webm'), /separate Gemini key/);
 });
 
-test('the popup tests and saves Pareto without overwriting the existing Gemini voice key', async (t) => {
+test('the popup tests and saves OpenCode without overwriting the existing Gemini voice key', async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
   await page.addInitScript(() => {
@@ -562,26 +795,161 @@ test('the popup tests and saves Pareto without overwriting the existing Gemini v
       ),
     }),
   );
-  await page.route('https://api.unbiased.ai/**', (route) => {
-    assert.equal(route.request().url(), 'https://api.unbiased.ai/v1/chat/completions');
-    assert.equal(route.request().postDataJSON().model, 'pareto');
+  await page.route('https://opencode.ai/**', (route) => {
+    const req = route.request();
+    // model discovery: the popup asks for the list instead of a typed name
+    if (req.url().endsWith('/models'))
+      return route.fulfill({
+        json: {
+          data: [
+            { id: 'glm-5.3-flash' },
+            { id: 'glm-5.3-flash' },
+            { id: 'text-embedding-3-small' },
+          ],
+        },
+      });
+    assert.equal(req.url(), 'https://opencode.ai/inference/go/openai/v1/chat/completions');
+    assert.equal(req.postDataJSON().model, 'glm-5.3-flash');
+    assert.equal(req.headers()['x-opencode-session'], 'handsfree-test');
     return route.fulfill({ json: { choices: [{ message: { content: 'OK' } }] } });
   });
+  await page.route('https://generativelanguage.googleapis.com/**', (route) =>
+    route.fulfill({
+      json: {
+        models: [
+          { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
+        ],
+      },
+    }),
+  );
   await page.goto('https://handsfree.test/src/popup.html');
   await page.waitForFunction(() => document.getElementById('model').value.length > 0);
-  await page.locator('#provider').selectOption('unbiased');
-  assert.equal(await page.locator('#model').inputValue(), 'pareto');
-  assert.equal(await page.locator('#model').getAttribute('readonly'), '');
-  await page.locator('#key').fill('fixture-pareto-key');
+  await page.locator('#provider').selectOption('opencode');
+  assert.equal(await page.locator('#model').inputValue(), 'glm-5.3-flash');
+  // the Gemini voice key must never leak into the OpenCode key field
+  assert.equal(await page.locator('#key').inputValue(), '');
+  await page.locator('#key').fill('fixture-opencode-key');
   await page.locator('#test').click();
   await page.waitForFunction(() =>
     document.getElementById('status').textContent.includes('Key works'),
   );
   await page.locator('#save').click();
   const saved = await page.evaluate(() => window.hfSavedConfig);
-  assert.equal(saved.provider, 'unbiased');
-  assert.equal(saved.model, 'pareto');
-  assert.equal(saved.unbiasedKey, 'fixture-pareto-key');
+  assert.equal(saved.provider, 'opencode');
+  assert.equal(saved.model, 'glm-5.3-flash');
+  assert.equal(saved.opencodeKey, 'fixture-opencode-key');
   assert.equal(saved.aistudioKey, 'fixture-voice-key');
   assert.equal(saved.AISTUDIO_API_KEY, 'fixture-voice-key');
+});
+
+/** Popup page backed by an in-memory chrome.storage.local mock. */
+async function openPopup(t, data) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.addInitScript((seed) => {
+    const store = { ...seed };
+    window.chrome = {
+      storage: {
+        local: {
+          get: async () => ({ ...store }),
+          set: async (values) => {
+            Object.assign(store, values);
+            window.hfSavedConfig = { ...store };
+          },
+        },
+      },
+    };
+    window.close = () => {};
+  }, data);
+  await page.route('https://handsfree.test/src/**', (route) =>
+    route.fulfill({
+      path: fileURLToPath(
+        new URL(`../extension${new URL(route.request().url()).pathname}`, import.meta.url),
+      ),
+    }),
+  );
+  // the popup discovers models — keep the tests off the real network
+  await page.route('https://opencode.ai/**', (route) =>
+    route.fulfill({ json: { data: [{ id: 'glm-5.3-flash' }, { id: 'glm-5.3-flash' }] } }),
+  );
+  await page.route('https://generativelanguage.googleapis.com/**', (route) =>
+    route.fulfill({
+      json: {
+        models: [
+          { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
+        ],
+      },
+    }),
+  );
+  await page.goto('https://handsfree.test/src/popup.html');
+  await page.waitForFunction(() => document.getElementById('model').value.length > 0);
+  return page;
+}
+
+test('Gemini and OpenCode each keep their own saved key', async (t) => {
+  const page = await openPopup(t, {
+    provider: 'opencode',
+    apiKey: 'oc-active-key-000111',
+    opencodeKey: 'oc-active-key-000111',
+    aistudioKey: 'AIza-fixture-voice-key',
+    AISTUDIO_API_KEY: 'AIza-fixture-voice-key',
+  });
+  // the active provider's own key is what loads into the field
+  assert.equal(await page.locator('#key').inputValue(), 'oc-active-key-000111');
+  assert.equal(await page.locator('#modeText').textContent(), 'Smart');
+  assert.equal(await page.locator('#voiceCard').isVisible(), true);
+  // switching to Gemini loads the Gemini key, never the OpenCode one
+  await page.locator('#provider').selectOption('aistudio');
+  assert.equal(await page.locator('#key').inputValue(), 'AIza-fixture-voice-key');
+  assert.equal(await page.locator('#voiceCard').isHidden(), true);
+  assert.equal(await page.locator('#voiceNote').isVisible(), true);
+  // back to OpenCode → its key again, voice card returns
+  await page.locator('#provider').selectOption('opencode');
+  assert.equal(await page.locator('#key').inputValue(), 'oc-active-key-000111');
+  assert.equal(await page.locator('#voiceCard').isVisible(), true);
+  // saving a new OpenCode key must not touch the Gemini voice key
+  await page.locator('#key').fill('oc-new-key-999888777');
+  await page.locator('#save').click();
+  const saved = await page.evaluate(() => window.hfSavedConfig);
+  assert.equal(saved.provider, 'opencode');
+  assert.equal(saved.model, 'glm-5.3-flash');
+  assert.equal(saved.opencodeKey, 'oc-new-key-999888777');
+  assert.equal(saved.aistudioKey, 'AIza-fixture-voice-key');
+  assert.equal(saved.AISTUDIO_API_KEY, 'AIza-fixture-voice-key');
+  assert.equal(await page.locator('#modeText').textContent(), 'Smart');
+});
+
+test('a removed provider falls back to Gemini and asks to re-save', async (t) => {
+  const page = await openPopup(t, {
+    provider: 'deepseek',
+    apiKey: 'sk-old-key-123',
+    deepseekKey: 'sk-old-key-123',
+  });
+  assert.equal(await page.locator('#provider').inputValue(), 'aistudio');
+  // the stale key never shows up under Gemini
+  assert.equal(await page.locator('#key').inputValue(), '');
+  assert.equal(await page.locator('#modeText').textContent(), 'Basic');
+  assert.match(await page.locator('#status').textContent(), /Unsupported provider/);
+  // saving under Gemini leaves the old key alone in storage
+  await page.locator('#key').fill('AIza-new-key-456');
+  await page.locator('#save').click();
+  const saved = await page.evaluate(() => window.hfSavedConfig);
+  assert.equal(saved.provider, 'aistudio');
+  assert.equal(saved.deepseekKey, 'sk-old-key-123');
+});
+
+test('configSaved flips open pills from basic to smart without a reload', async (t) => {
+  const page = await fixture(t, '<h1>Fixture</h1>');
+  await page.waitForFunction(() =>
+    document.getElementById('hf-status').textContent.startsWith('No key yet'),
+  );
+  assert.equal(await page.locator('#hf-mode').textContent(), 'BASIC');
+  // the popup saved a key → the background re-answers hello affirmatively
+  await page.evaluate(() => {
+    window.chrome.runtime.sendMessage = async (msg) =>
+      msg.type === 'hello' ? { hasKey: true, keyOk: true } : { ok: true };
+  });
+  await send(page, { type: 'configSaved' });
+  await page.waitForFunction(() => document.getElementById('hf-mode').textContent === 'SMART');
+  assert.equal(await page.locator('#hf-status').textContent(), 'Tap mic or type below');
 });

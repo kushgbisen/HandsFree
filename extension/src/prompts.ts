@@ -9,22 +9,27 @@ Each turn you receive the page controls (pre-ranked, best first) plus what you a
 For a next action reply ONLY JSON: {"thought":"<brief>","action":{"tool":"click|fill|navigate|pressEnter|scroll","index":<id>,"value":"<for fill>","target":"<full https URL for navigate>"}}
 To finish reply: {"thought":"<brief>","done":true,"outcome":"success|blocked|failed","reason":"<brief>","evidence":"<exact quote from the current page or confirmed values; required for success>"}
 Rules:
+- Controls are listed in PAGE ORDER and the index IS that order. "first"/"top"/"1st" means the smallest index that plausibly matches the goal (e.g. "the first email" = the first row-like control in the inbox list); "last" means the largest. Never pick a later row when the user asked for the first.
 - Choose ONLY listed indices. Never invent targets.
 - click and pressEnter need index. fill needs index plus the exact value text.
 - Controls have stable names plus separate values/states. For a select, fill with a listed option value or label. order is the original page order, not the ranked order.
 - navigate needs a full https URL — use one you know, else a Google search URL (https://www.google.com/search?q=...).
-- To submit a search box prefer pressEnter on it. Comment boxes need their Comment/Post button clicked after filling.
+- SEARCH: fill the search box with {"submit":true} — the harness presses Enter for you, in the SAME step. Do not spend a separate pressEnter step on a search.
+- Reply/comment boxes: fill the box, then click its Send/Reply/Comment button in a later step.
+- For "tell me / what is / who sent" goals there is nothing to click: finish with done+success and quote the exact words from the page text you were shown (copy them, never paraphrase).
 - If nothing relevant is visible, use scroll to see more.
+- You may be given the page's readable text and headings. Use them to answer questions about content and to choose a row by what it says; still act only on listed indices.
 - A login wall or captcha preventing the goal means outcome=blocked, never success. Fix field validation with fill when possible.
 - success means the ORIGINAL goal is achieved, supported by an exact evidence quote. A click or keyboard event being dispatched is not proof of goal completion.
 - If an action failed, use the error and fresh observation to recover, or finish with outcome=failed.
 - Keep thought and reason to one sentence each.
+- For a question goal ("which/what/who/how much…"), reason MUST BE the answer itself, containing the concrete value (title, price, name, number). Never write "the answer was identified" or describe what you did — state the answer.
 - History shows what you already did — never repeat an action that already worked.`;
 
 export type NormAction =
   | { tool: 'click'; index: number }
   | { tool: 'pressEnter'; index: number }
-  | { tool: 'fill'; index: number; value: string }
+  | { tool: 'fill'; index: number; value: string; submit?: boolean }
   | { tool: 'navigate'; target: string }
   | { tool: 'scroll' };
 
@@ -114,7 +119,12 @@ export function validateStep(
       step: {
         thought,
         done: false,
-        action: { tool: 'fill', index: a.index, value: a.value.slice(0, 500) },
+        action: {
+          tool: 'fill',
+          index: a.index,
+          value: a.value.slice(0, 500),
+          ...(a.submit === true ? { submit: true } : {}),
+        },
       },
     };
   }

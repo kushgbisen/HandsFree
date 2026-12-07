@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { Candidate, Observation } from '../browser/observe.js';
 import { callLLM, hasLLM } from './llm.js';
+import { memoryBlock } from './memory.js';
 
 const id = z.number().int().nonnegative();
 export const ActionSchema = z.discriminatedUnion('tool', [
@@ -38,15 +39,51 @@ Use ONLY observed ids. Names, values, link destinations, and original page order
 Completion: {"done":true,"outcome":"success|blocked|failed","reason":"<brief>","evidence":"<exact completion quote from current page or confirmed receipts>"}. Success needs real evidence of the ORIGINAL goal; an interaction alone does not prove completion. Login/captcha preventing the goal is blocked.
 Read the latest page and action receipts, recover from errors, and do not repeat an action that already worked. No explanations, markdown, or long reasoning.`;
 
+/** Find the first balanced {...} object in the model reply (tolerates markdown and prose). */
+function extractJsonObject(text: string): any {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] !== '{') continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let j = i; j < cleaned.length; j++) {
+      const ch = cleaned[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(cleaned.slice(i, j + 1));
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function parseDecision(text: string, candidates: Candidate[]): Decision {
   try {
-    const clean = text
-      .trim()
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/```\s*$/, '');
-    const start = clean.indexOf('{');
-    const end = clean.lastIndexOf('}');
-    const raw = JSON.parse(clean.slice(start, end + 1));
+    const raw = extractJsonObject(text);
+    if (raw === null || typeof raw !== 'object')
+      throw new Error('reply does not contain a JSON object');
     // Small models often wrap each batch item in the single-action envelope.
     if (Array.isArray(raw.actions))
       raw.actions = raw.actions.map((entry: { action?: object }) => entry?.action ?? entry);
@@ -102,6 +139,7 @@ export async function plan(
 ): Promise<Decision> {
   const candidates = shortlist(goal, observation.candidates, history.slice(-2).join(' '));
   if (!hasLLM()) return basicDecision(goal, candidates);
+  const memory = memoryBlock();
   const user = JSON.stringify({
     goal,
     page: {
@@ -110,6 +148,7 @@ export async function plan(
       text: observation.text,
       alerts: observation.alerts,
     },
+    ...(memory ? { memory } : {}),
     history: history.slice(-8),
     error: lastError || undefined,
     controls: candidates.map(
@@ -129,7 +168,7 @@ export async function plan(
   return parseDecision(await callLLM(SYSTEM, user, signal), candidates);
 }
 
-function basicDecision(goal: string, candidates: Candidate[]): Decision {
+export function basicDecision(goal: string, candidates: Candidate[]): Decision {
   const search = goal.match(/^(?:search(?: for)?|look up|google)\s+(.+)$/i);
   if (search) {
     const target = candidates.find(

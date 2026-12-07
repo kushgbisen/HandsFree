@@ -50,8 +50,8 @@ test('exhausted retries return a useful error without an unhandled event', async
   await assert.rejects(listenAvailable(server, port, 1), /HANDSFREE_PORT/);
 });
 
-test('the local HUD follows fallback ports while remote targets are preserved', () => {
-  assert.equal(startupTarget('http://localhost:3000/', 3000, 3001), 'http://localhost:3001/');
-  assert.equal(startupTarget(undefined, 3000, 3001), 'http://localhost:3001/');
+test('the browser starts on a neutral page unless a remote target is configured', () => {
+  assert.equal(startupTarget('http://localhost:3000/', 3000, 3001), 'about:blank');
+  assert.equal(startupTarget(undefined, 3000, 3001), 'about:blank');
   assert.equal(startupTarget('https://example.com/login', 3000, 3001), 'https://example.com/login');
 });

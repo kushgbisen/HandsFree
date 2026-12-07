@@ -18,6 +18,14 @@ export function verifyLocal(
   receipt: Receipt,
 ): string | null {
   if (blocker(observation)) return null;
+  // Navigation success is not an answer: report-style goals must be completed
+  // with evidence, not short-circuited by a URL match.
+  if (
+    /\b(tell|report|say|what|which|who|whom|whose|summari[sz]e|explain|how many|how much)\b/i.test(
+      goal,
+    )
+  )
+    return null;
   const query = goal
     .match(/^(?:please\s+)?(?:search(?: for)?|look up|google)\s+(.+)$/i)?.[1]
     .replace(/^"|"$/g, '');

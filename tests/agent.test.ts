@@ -4,9 +4,11 @@ import { chromium, type Browser, type Page } from 'playwright';
 import { runGoal, runChain, type Decider } from '../src/agent/loop.js';
 import { observePage } from '../src/browser/observe.js';
 import { executeAction } from '../src/browser/actions.js';
-import { parseDecision } from '../src/agent/planner.js';
+import { parseDecision, basicDecision } from '../src/agent/planner.js';
 import { callLLM, getLLMInfo, hasLLM } from '../src/agent/llm.js';
-import { splitGoal, directTarget } from '../src/agent/tasks.js';
+import { splitGoal, directTarget, loginGoal, resolveUrl } from '../src/agent/tasks.js';
+import { loginFlow } from '../src/browser/login.js';
+import type { Candidate } from '../src/browser/observe.js';
 
 let browser: Browser;
 const originalFetch = globalThis.fetch;
@@ -320,6 +322,44 @@ test('task splitting protects quoted values and refuses silent truncation', () =
   );
 });
 
+test('site and login goal parsers resolve names, aliases, and domains', () => {
+  assert.equal(loginGoal('login to LMS'), 'LMS');
+  assert.equal(loginGoal('sign in to github'), 'github');
+  assert.equal(resolveUrl('github'), 'https://github.com/');
+  assert.equal(
+    resolveUrl('the-internet.herokuapp.com/login'),
+    'https://the-internet.herokuapp.com/login',
+  );
+  assert.equal(resolveUrl('localhost:3000/hud'), 'http://localhost:3000/hud');
+  assert.equal(resolveUrl('LMS'), null); // unknown nickname without an alias
+});
+
+test('deterministic login flow fills credentials and verifies success', async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.route('https://hf.test/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/secure') {
+      return route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Secure Area</title><main>You logged into a secure area! <a href="/logout">Logout</a></main>',
+      });
+    }
+    return route.fulfill({
+      contentType: 'text/html',
+      body: '<title>Login</title><main><form action="/secure"><input type="text" aria-label="Username"><input type="password" aria-label="Password"><button>Login</button></form></main>',
+    });
+  });
+  await page.goto('https://hf.test/login');
+  const result = await loginFlow(
+    page,
+    { url: 'https://hf.test/login', username: 'tomsmith', password: 'SuperSecretPassword!' },
+    new AbortController().signal,
+  );
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.match((await page.textContent('main')) ?? '', /logged into a secure area/);
+});
+
 test('the model client sends one short request and does not auto-retry quota errors', async () => {
   process.env.LLM_PROVIDER = 'aistudio';
   process.env.AISTUDIO_API_KEY = 'fixture-key';
@@ -337,11 +377,72 @@ test('the model client sends one short request and does not auto-retry quota err
   assert.equal(requests, 1);
 });
 
+test('the model client retries a transient 5xx once, then succeeds', async () => {
+  process.env.LLM_PROVIDER = 'generic';
+  process.env.LLM_API_KEY = 'fixture-key';
+  process.env.LLM_MODEL = 'fixture-model';
+  process.env.LLM_BASE_URL = 'https://fixture.invalid/v1';
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    if (requests === 1)
+      return new Response(JSON.stringify({ error: { message: 'upstream down' } }), {
+        status: 503,
+      });
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  };
+  assert.equal(await callLLM('system', 'user'), '{"ok":true}');
+  assert.equal(requests, 2);
+});
+
 test('invalid target ids are rejected before executing', () => {
   assert.throws(
     () => parseDecision('{"action":{"tool":"click","id":999}}', []),
     /current observation/,
   );
+});
+
+test('parseDecision extracts the first balanced JSON from prose and code fences', () => {
+  const candidate = {
+    id: 1,
+    selector: '[data-hf-id="1"]',
+    description: 'button "Search"',
+    name: 'Search',
+    role: 'button',
+    method: 'click',
+    order: 0,
+  } as Candidate;
+  const decision = parseDecision(
+    'Sure, here you go:\n```json\n{"action":{"tool":"click","id":1}}\n``` end',
+    [candidate],
+  );
+  assert.deepEqual(decision, { action: { tool: 'click', id: 1 } });
+});
+
+test('parseDecision ignores stray braces in leading prose', () => {
+  const candidate = {
+    id: 1,
+    selector: '[data-hf-id="1"]',
+    description: 'button "Search"',
+    name: 'Search',
+    role: 'button',
+    method: 'click',
+    order: 0,
+  } as Candidate;
+  const decision = parseDecision('Step {1} of {2}: {"action":{"tool":"click","id":1}}', [
+    candidate,
+  ]);
+  assert.deepEqual(decision, { action: { tool: 'click', id: 1 } });
+});
+
+test('basicDecision handles explicit search without an LLM', () => {
+  const candidates = [
+    { id: 1, name: 'Search', role: 'searchbox', method: 'fill', order: 0 },
+    { id: 2, name: 'Sign in', role: 'button', method: 'click', order: 1 },
+  ] as Candidate[];
+  assert.deepEqual(basicDecision('search for cats', candidates), {
+    action: { tool: 'fill', id: 1, value: 'cats', submit: true },
+  });
 });
 
 test('explicit Unbiased selects Pareto over Gemini and uses authenticated chat completions', async () => {
@@ -371,4 +472,33 @@ test('an explicitly selected Unbiased provider never borrows a Gemini key', asyn
   process.env.AISTUDIO_API_KEY = 'fixture-gemini-key';
   assert.equal(hasLLM(), false);
   await assert.rejects(callLLM('system', 'user'), /UNBIASED_API_KEY/);
+});
+
+test('explicit OpenCode Go uses its OpenAI-compatible endpoint and omits JSON mode', async () => {
+  process.env.LLM_PROVIDER = 'opencode';
+  process.env.OPENCODE_API_KEY = 'fixture-oc-key';
+  process.env.OPENCODE_MODEL = 'gpt-5.4-mini';
+  let requests = 0;
+  globalThis.fetch = async (url, init) => {
+    requests++;
+    assert.equal(String(url), 'https://opencode.ai/inference/go/openai/v1/chat/completions');
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer fixture-oc-key');
+    assert.equal(new Headers(init?.headers).get('x-opencode-session'), 'handsfree');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, 'gpt-5.4-mini');
+    assert.equal(body.response_format, undefined);
+    assert.equal(body.messages[0].role, 'system');
+    return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  };
+  assert.equal(getLLMInfo(), 'opencode:gpt-5.4-mini');
+  assert.equal(await callLLM('system', 'user'), '{"ok":true}');
+  assert.equal(requests, 1);
+});
+
+test('explicit OpenCode Go never borrows another provider key', async () => {
+  process.env.LLM_PROVIDER = 'opencode';
+  delete process.env.OPENCODE_API_KEY;
+  process.env.OPENAI_API_KEY = 'fixture-openai-key';
+  assert.equal(hasLLM(), false);
+  await assert.rejects(callLLM('system', 'user'), /OPENCODE_API_KEY/);
 });

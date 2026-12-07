@@ -37,7 +37,7 @@ export async function observePage(tabId, retries = 2) {
       };
     } catch (e) {
       lastErr = e;
-      if (i < retries) await sleep(350);
+      if (i < retries) await sleep(200);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error('observe failed');
@@ -92,7 +92,7 @@ export async function navigateTab(tabId, url, signal, timeoutMs = 12000) {
     if (Date.now() - start > timeoutMs) {
       throw new Error('page took too long to load');
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 150));
   }
 }
 export function withTimeout(p, ms) {

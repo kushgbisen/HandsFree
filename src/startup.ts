@@ -51,7 +51,7 @@ export function startupTarget(
   requestedPort: number,
   actualPort: number,
 ): string {
-  const localHud = `http://localhost:${actualPort}/`;
+  const localHud = 'about:blank';
   if (
     !configuredUrl ||
     configuredUrl === `http://localhost:${requestedPort}/` ||

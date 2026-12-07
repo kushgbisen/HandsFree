@@ -1,4 +1,4 @@
-export type Provider = 'openrouter' | 'aistudio' | 'deepseek' | 'openai' | 'unbiased' | 'generic';
+export type Provider = 'aistudio' | 'opencode';
 
 export type LLMConfig = {
   provider: Provider;
@@ -7,20 +7,43 @@ export type LLMConfig = {
   baseUrl?: string;
 };
 
-const DEFAULT_MODEL: Record<Provider, string> = {
+export const DEFAULT_MODEL: Record<Provider, string> = {
   aistudio: 'gemini-3.1-flash-lite',
-  openrouter: 'google/gemini-2.0-flash-exp:free',
-  deepseek: 'deepseek-chat',
-  openai: 'gpt-4o-mini',
-  unbiased: 'pareto',
-  generic: 'gpt-4o-mini',
+  opencode: 'glm-5.3-flash',
 };
-const BASE_URL: Partial<Record<Provider, string>> = {
-  openrouter: 'https://openrouter.ai/api/v1',
-  deepseek: 'https://api.deepseek.com',
-  openai: 'https://api.openai.com/v1',
-  unbiased: 'https://api.unbiased.ai/v1',
-};
+
+/**
+ * Models measured too slow to drive a live loop (~8s per decision instead of
+ * ~1-2s). An install that saved one of these before the default changed would
+ * otherwise keep timing out forever, so resolveModel() migrates it away.
+ */
+const TOO_SLOW = new Set(['deepseek-v4-pro']);
+const OPENCODE_BASE_URL = 'https://opencode.ai/inference/go/openai/v1';
+
+type Stored = Record<string, string | undefined>;
+
+/**
+ * The provider to use: whatever is saved, or the first supported key found.
+ * Installs saved under a removed provider (deepseek/openai/…) fall back to
+ * OpenCode when its key exists, otherwise Gemini.
+ */
+export function resolveProvider(data: Stored): Provider {
+  const saved = data.provider as Provider | undefined;
+  if (saved === 'aistudio' || saved === 'opencode') return saved;
+  return data.opencodeKey ? 'opencode' : 'aistudio';
+}
+
+/** Saved model when it belongs to the resolved provider, else its default. */
+export function resolveModel(data: Stored, provider: Provider): string {
+  const saved = data.provider === provider ? data.model?.trim() : undefined;
+  if (!saved) return DEFAULT_MODEL[provider];
+  return TOO_SLOW.has(saved) ? DEFAULT_MODEL[provider] : saved;
+}
+
+/** True when a saved model was replaced by the default (popup shows a notice). */
+export function modelWasMigrated(data: Stored, provider: Provider): boolean {
+  return data.provider === provider && !!data.model && TOO_SLOW.has(data.model.trim());
+}
 
 export async function getConfig(): Promise<LLMConfig | null> {
   const data = (await chrome.storage.local.get([
@@ -28,42 +51,26 @@ export async function getConfig(): Promise<LLMConfig | null> {
     'provider',
     'model',
     'aistudioKey',
-    'openrouterKey',
-    'deepseekKey',
-    'openaiKey',
-    'unbiasedKey',
+    'opencodeKey',
     'AISTUDIO_API_KEY',
-    'baseUrl',
-  ])) as Record<string, string | undefined>;
-  // popup stores apiKey generically, plus explicit provider/model
-  const provider = (data.provider as Provider) || detectProvider(data);
+  ])) as Stored;
+  const provider = resolveProvider(data);
   const apiKey =
     data[`${provider}Key`] ||
     data.apiKey ||
     (provider === 'aistudio' ? data.AISTUDIO_API_KEY : undefined);
-
-  if (!apiKey || !(provider in DEFAULT_MODEL)) return null;
-  if (provider === 'generic' && !data.baseUrl) return null;
+  if (!apiKey) return null;
 
   return {
     provider,
     apiKey,
-    model: provider === 'unbiased' ? 'pareto' : data.model || DEFAULT_MODEL[provider],
-    baseUrl: provider === 'generic' ? data.baseUrl : BASE_URL[provider],
+    model: resolveModel(data, provider),
+    baseUrl: provider === 'opencode' ? OPENCODE_BASE_URL : undefined,
   };
 }
 
-function detectProvider(data: Record<string, string | undefined>): Provider {
-  if (data.openrouterKey) return 'openrouter';
-  if (data.aistudioKey) return 'aistudio';
-  if (data.deepseekKey) return 'deepseek';
-  if (data.openaiKey) return 'openai';
-  if (data.unbiasedKey) return 'unbiased';
-  return 'aistudio';
-}
-
 function openAIBaseUrl(config: LLMConfig): string {
-  return (config.baseUrl || BASE_URL[config.provider] || BASE_URL.openai!).replace(/\/$/, '');
+  return (config.baseUrl || OPENCODE_BASE_URL).replace(/\/$/, '');
 }
 
 /**
@@ -91,16 +98,12 @@ export async function streamLLM(
     };
   } else {
     url = `${openAIBaseUrl(cfg)}/chat/completions`;
-    if (cfg.provider === 'openrouter') {
-      headers['HTTP-Referer'] = 'https://github.com/handsfree';
-      headers['X-Title'] = 'HandsFree';
-    }
     headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+    headers['x-opencode-session'] = 'handsfree';
     body = {
       model: cfg.model,
       temperature: 0.1,
       stream: true,
-      response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -162,25 +165,7 @@ export async function hasLLM(): Promise<boolean> {
 export async function validateKey(config?: LLMConfig): Promise<void> {
   const cfg = config ?? (await getConfig());
   if (!cfg) throw new Error('no key saved');
-  const signal = AbortSignal.timeout(cfg.provider === 'unbiased' ? 30000 : 8000);
-  if (cfg.provider === 'unbiased') {
-    // Unbiased has no GET /v1/models: prove authentication with a real completion.
-    const res = await fetch(`${openAIBaseUrl(cfg)}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      signal,
-      body: JSON.stringify({
-        model: 'pareto',
-        max_tokens: 32,
-        messages: [{ role: 'user', content: 'Reply with OK.' }],
-      }),
-    });
-    if (!res.ok) throw new Error(`Unbiased ${res.status} — check key and account access`);
-    const reply = await res.json();
-    if (!reply.choices?.[0]?.message?.content?.trim())
-      throw new Error('Unbiased returned an empty reply');
-    return;
-  }
+  const signal = AbortSignal.timeout(8000);
   if (cfg.provider === 'aistudio') {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}?key=${cfg.apiKey}`,
@@ -189,13 +174,72 @@ export async function validateKey(config?: LLMConfig): Promise<void> {
     if (!res.ok) throw new Error(`rejected (${res.status}) — check key and model`);
     return;
   }
-  const headers: Record<string, string> = { Authorization: `Bearer ${cfg.apiKey}` };
-  if (cfg.provider === 'openrouter') {
-    headers['HTTP-Referer'] = 'https://github.com/handsfree';
-    headers['X-Title'] = 'HandsFree';
-  }
-  const res = await fetch(`${openAIBaseUrl(cfg)}/models`, { headers, signal });
+  // OpenCode Go has no GET /models: prove authentication with a tiny completion.
+  const res = await fetch(`${openAIBaseUrl(cfg)}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'x-opencode-session': 'handsfree-test',
+    },
+    signal,
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'Reply OK' }],
+    }),
+  });
   if (!res.ok) throw new Error(`rejected (${res.status}) — check key and model`);
+}
+
+/** Non-chat entries every provider also lists (embeddings, speech, image, research). */
+const NOT_CHAT =
+  /embedding|whisper|tts|moderation|dall-e|transcribe|imagen|learnlm|image|nano-banana|deep-research|antigravity|computer-use/i;
+
+/** Fast, JSON-reliable models first — that is what a live run wants. */
+function byUsefulness(a: string, b: string): number {
+  const rank = (name: string) =>
+    (/flash-lite|flash|mini|haiku|luna|instant|spark/i.test(name) ? 0 : 2) +
+    (/pro|max|opus|thinking|reason/i.test(name) ? 1 : 0);
+  return rank(a) - rank(b) || a.localeCompare(b);
+}
+
+/**
+ * Ask the provider which text models this key can use, so the popup offers a
+ * list instead of a free-text field. Throws on failure — the caller falls back
+ * to the provider default model.
+ */
+export async function listModels(provider: Provider, apiKey: string): Promise<string[]> {
+  const signal = AbortSignal.timeout(8000);
+  if (provider === 'aistudio') {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal },
+    );
+    if (!res.ok) throw new Error(`Gemini model list rejected (${res.status})`);
+    const body = (await res.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const models = (body.models ?? [])
+      .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
+      .map((m) => (m.name ?? '').replace(/^models\//, ''))
+      .filter((id) => id && !NOT_CHAT.test(id))
+      .sort(byUsefulness);
+    if (!models.length) throw new Error('Gemini returned no text models');
+    return models;
+  }
+  const res = await fetch(`${OPENCODE_BASE_URL.replace(/\/$/, '')}/models`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal,
+  });
+  if (!res.ok) throw new Error(`OpenCode model list rejected (${res.status})`);
+  const body = (await res.json()) as { data?: Array<{ id?: string }> };
+  const models = (body.data ?? [])
+    .map((m) => m.id ?? '')
+    .filter((id) => id && !NOT_CHAT.test(id) && !/decision/i.test(id))
+    .sort(byUsefulness);
+  if (!models.length) throw new Error('OpenCode returned no text models');
+  return models;
 }
 
 export async function callLLM(system: string, user: string, signal?: AbortSignal): Promise<string> {
@@ -222,22 +266,17 @@ export async function callLLM(system: string, user: string, signal?: AbortSignal
     return j.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   }
 
-  const baseUrl = openAIBaseUrl(cfg);
-
-  const res = await fetch(`${baseUrl}/chat/completions`, {
+  const res = await fetch(`${openAIBaseUrl(cfg)}/chat/completions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${cfg.apiKey}`,
-      ...(cfg.provider === 'openrouter'
-        ? { 'HTTP-Referer': 'https://github.com/handsfree', 'X-Title': 'HandsFree' }
-        : {}),
+      'x-opencode-session': 'handsfree',
     },
     signal,
     body: JSON.stringify({
       model: cfg.model,
       temperature: 0.1,
-      response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -252,7 +291,8 @@ export async function callLLM(system: string, user: string, signal?: AbortSignal
 /**
  * Voice transcription with the saved provider key — the second half of our
  * own audio pipeline (getUserMedia + MediaRecorder live in content.ts).
- * Gemini transcribes audio natively; OpenAI-compatible providers use Whisper.
+ * Gemini transcribes audio natively; OpenCode Go is text-only and borrows
+ * the separately saved Gemini voice key.
  */
 export async function transcribeAudio(
   b64: string,
@@ -261,8 +301,8 @@ export async function transcribeAudio(
 ): Promise<string> {
   let cfg = await getConfig();
   if (!cfg) throw new Error('No API key — set in HandsFree popup');
-  if (cfg.provider === 'unbiased') {
-    // Pareto is text-only. Preserve the separately saved Gemini voice provider.
+  if (cfg.provider === 'opencode') {
+    // OpenCode Go is text-only. Preserve the separately saved Gemini voice provider.
     const voice = (await chrome.storage.local.get([
       'aistudioKey',
       'AISTUDIO_API_KEY',
@@ -271,9 +311,9 @@ export async function transcribeAudio(
     const apiKey = voice.aistudioKey || voice.AISTUDIO_API_KEY;
     if (!apiKey)
       throw new Error(
-        'Pareto needs a separate Gemini key for voice — save Gemini first, then switch back to Unbiased; or type your command',
+        'OpenCode Go is text-only — add a separate Gemini key in the popup (Voice) or type your command',
       );
-    cfg = { provider: 'aistudio', apiKey, model: voice.aistudioModel || 'gemini-3.1-flash-lite' };
+    cfg = { provider: 'aistudio', apiKey, model: voice.aistudioModel || DEFAULT_MODEL.aistudio };
   }
   const timeout = AbortSignal.timeout(25000);
   const anyOf = (AbortSignal as unknown as { any?: (sigs: AbortSignal[]) => AbortSignal }).any;
@@ -281,65 +321,27 @@ export async function transcribeAudio(
     signal && typeof anyOf === 'function' ? anyOf.call(AbortSignal, [signal, timeout]) : timeout;
   const cleanMime = mime.split(';')[0] || 'audio/webm';
 
-  if (cfg.provider === 'aistudio') {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent?key=${cfg.apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: sig,
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { inlineData: { mimeType: cleanMime, data: b64 } },
-                {
-                  text: 'Transcribe this short voice command exactly. Reply with ONLY the transcribed words, no quotes or commentary.',
-                },
-              ],
-            },
-          ],
-          generationConfig: { temperature: 0, maxOutputTokens: 100 },
-        }),
-      },
-    );
-    if (!res.ok) {
-      const t = await res.text().catch(() => '');
-      const err: Error & { status?: number } = new Error(
-        `HTTP ${res.status}: ${t.slice(0, 160) || res.statusText}`,
-      );
-      err.status = res.status;
-      throw err;
-    }
-    const j = await res.json();
-    const text = ((j.candidates?.[0]?.content?.parts ?? []) as Array<{ text?: string }>)
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim()
-      .replace(/^["'“”]+|["'“”]+$/g, '');
-    if (!text) throw new Error('transcription came back empty — speak closer and try again');
-    return text;
-  }
-
-  if (cfg.provider === 'deepseek' || cfg.provider === 'generic') {
-    throw new Error('voice needs a Gemini or OpenAI-compatible key — type instead for now');
-  }
-  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  const form = new FormData();
-  form.append('file', new Blob([bin], { type: cleanMime }), 'cmd.webm');
-  form.append('model', 'whisper-1');
-  form.append('response_format', 'json');
-  const headers: Record<string, string> = { Authorization: `Bearer ${cfg.apiKey}` };
-  if (cfg.provider === 'openrouter') {
-    headers['HTTP-Referer'] = 'https://github.com/handsfree';
-    headers['X-Title'] = 'HandsFree';
-  }
-  const res = await fetch(`${openAIBaseUrl(cfg)}/audio/transcriptions`, {
-    method: 'POST',
-    headers,
-    signal: sig,
-    body: form,
-  });
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent?key=${cfg.apiKey}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: sig,
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { inlineData: { mimeType: cleanMime, data: b64 } },
+              {
+                text: 'Transcribe this short voice command exactly. Reply with ONLY the transcribed words, no quotes or commentary.',
+              },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0, maxOutputTokens: 100 },
+      }),
+    },
+  );
   if (!res.ok) {
     const t = await res.text().catch(() => '');
     const err: Error & { status?: number } = new Error(
@@ -349,7 +351,11 @@ export async function transcribeAudio(
     throw err;
   }
   const j = await res.json();
-  const text = ((j.text ?? '') as string).trim();
+  const text = ((j.candidates?.[0]?.content?.parts ?? []) as Array<{ text?: string }>)
+    .map((p) => p.text ?? '')
+    .join('')
+    .trim()
+    .replace(/^["'“”]+|["'“”]+$/g, '');
   if (!text) throw new Error('transcription came back empty — speak closer and try again');
   return text;
 }
