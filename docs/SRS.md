@@ -6,9 +6,9 @@
 **Project Track:** Major Project (with Minor Project foundational concepts addressed)  
 **Team Members:**
 
-1. **Kushagra** (Team Lead — Core ReAct Loop, Agent Planner, LLM Integration)
-2. **Vedant** (DOM Observation, ARIA Extraction Engine, Action Tools)
-3. **Adarsh** (Pill UI HUD, Speech-to-Text Pipeline, IPC Message Routing)
+1. **Kushagra** — SAP ID `590014177` (Team Lead — Core ReAct Loop, Agent Planner, LLM Integration)
+2. **Vedant** — SAP ID `590011057` (DOM Observation, ARIA Extraction Engine, Action Tools)
+3. **Adarsh Rawat** — SAP ID `590013963` (Pill UI HUD, Speech-to-Text Pipeline, IPC Message Routing)
 
 ---
 

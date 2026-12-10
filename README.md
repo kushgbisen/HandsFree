@@ -339,11 +339,11 @@ GitHub Actions (typecheck, lint, tests, format).
 
 ## Team
 
-| Member       | Contribution                                             |
-| ------------ | -------------------------------------------------------- |
-| **Kushagra** | Agent architecture: ReAct loop, planner, LLM integration |
-| **Vedant**   | DOM observation and ARIA extraction, action tools        |
-| **Adarsh**   | Pill UI/HUD, speech-to-text pipeline, message routing    |
+| Member           | SAP ID      | Contribution                                             |
+| ---------------- | ----------- | -------------------------------------------------------- |
+| **Kushagra**     | `590014177` | Agent architecture: ReAct loop, planner, LLM integration |
+| **Vedant**       | `590011057` | DOM observation and ARIA extraction, action tools        |
+| **Adarsh Rawat** | `590013963` | Pill UI/HUD, speech-to-text pipeline, message routing    |
 
 ---
 
