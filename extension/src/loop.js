@@ -518,6 +518,12 @@ export async function runGoal(goal, tabId, signal) {
         note: `basic action dispatched on ${shortlist[0]?.description ?? 'top control'}; goal not verified`,
       };
     }
+    // "open/click/search/fill ..." is an action goal: answering it before doing
+    // anything is a false completion, whatever evidence it quotes.
+    const actionGoal =
+      /^(?:please\s+)?(?:open|go to|visit|navigate|search|look up|google|find|play|watch|click|press|tap|fill|type|enter|scroll|comment|like|submit)\b/i.test(
+        goal,
+      );
     // one validated decision (up to 2 invalid retries, then the step fails)
     let invalid = 0;
     let badEvidence = 0;
@@ -539,10 +545,23 @@ export async function runGoal(goal, tabId, signal) {
         signal,
       );
       thinkMs = Date.now() - tThink;
-      const v =
+      let v =
         raw === null
           ? { ok: false, error: 'reply was not valid JSON — output only the JSON object' }
           : validateStep(raw, shown.length);
+      if (
+        v.ok &&
+        v.step.done &&
+        v.step.outcome === 'success' &&
+        actionGoal &&
+        history.length === 0
+      ) {
+        v = {
+          ok: false,
+          error:
+            'nothing has been done yet: this goal starts with an action, so take it (click / fill / navigate) before answering',
+        };
+      }
       if (
         v.ok &&
         v.step.done &&
@@ -551,7 +570,7 @@ export async function runGoal(goal, tabId, signal) {
       ) {
         // A bad quote is a grounding problem, not a malformed action: give it
         // its own budget and let the model keep working, with a hint it can copy.
-        if (++badEvidence > 2) {
+        if (++badEvidence > 3) {
           await updateHud(tabId, {
             status: 'Failed',
             verification: 'could not ground the answer in the page it read',
@@ -570,8 +589,13 @@ export async function runGoal(goal, tabId, signal) {
           .filter(Boolean)
           .join(' | ');
         lastError =
-          `success evidence was not found on the page. Copy an exact quote from what you were shown` +
-          `${hint ? `, for example: "${hint}"` : ''} — or keep acting toward the goal.`;
+          `Your last ${badEvidence} answers quoted text that is NOT on the page, so they were rejected. ` +
+          `STOP answering. Take the next ACTION now (click / fill / navigate / scroll) toward the goal. ` +
+          `Only answer when you can copy an exact quote from what you were shown` +
+          `${hint ? `, for example: "${hint}"` : ''}.`;
+        await updateHud(tabId, { thought: `correcting: ${lastError}`, thinking: true });
+        // keep working: a rejected quote must not consume the malformed-JSON budget
+        continue;
       } else if (v.ok) {
         decided = v.step;
         break;
@@ -601,7 +625,7 @@ export async function runGoal(goal, tabId, signal) {
       candidates.length,
       candidates
         .slice(0, 10)
-        .map((c) => c.name)
+        .map((c) => `${c.name}=${c.value ?? ''}=${c.checked ?? ''}=${c.selected ?? ''}`)
         .join('|'),
       (context.text ?? '').length,
       context.messages.length,

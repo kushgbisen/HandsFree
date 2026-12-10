@@ -389,7 +389,8 @@ test('fabricated completion evidence is rejected', async () => {
   // a bad quote is a grounding problem, not a malformed action
   assert.equal(result.outcome, 'failed');
   assert.match(result.note, /could not quote that answer from the page/);
-  assert.equal(prompts.length, 3);
+  // rejected quotes have their own budget and never look like "invalid actions"
+  assert.equal(prompts.length, 4);
   assert.ok(!hud.some((u) => u.status === 'Verified'));
 });
 

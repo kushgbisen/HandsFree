@@ -21,6 +21,7 @@ agent for headless/automated use.
 ## Contents
 
 - [What it does](#what-it-does)
+- [See it work](#see-it-work)
 - [Architecture](#architecture)
 - [How a command executes](#how-a-command-executes)
 - [Design decisions](#design-decisions)
@@ -54,6 +55,56 @@ Example goals:
 | `open YouTube, then open the first video`                                                               | Chooses the first row _by page order_, clicks it, confirms the watch page       |
 
 ---
+
+## See it work
+
+Recorded from the live extension in a normal Chrome profile. Each clip is the
+real run, trimmed to the browser window — no terminal, no cuts inside the action.
+
+### Fill and submit a real form
+
+<a href="docs/img/demo-httpbin-form.gif"><img src="docs/img/demo-httpbin-form.gif" alt="Filling and submitting httpbin's form" width="820"></a>
+
+```
+open https://httpbin.org/forms/post, then fill customer name with Ada Lovelace,
+fill telephone with 555-0100, choose size large, tick the cheese topping,
+then submit the form
+```
+
+Four different widget types in one task — text, telephone, a radio group and a
+checkbox — each value set through the page's own input path, then submitted. The
+`/post` page echoes back exactly what was entered:
+
+```json
+{ "custname": "Ada Lovelace", "custtel": "555-0100", "size": "large", "topping": "cheese" }
+```
+
+### Log in and reach a protected page
+
+<a href="docs/img/demo-saucedemo-login.gif"><img src="docs/img/demo-saucedemo-login.gif" alt="Logging in to saucedemo" width="820"></a>
+
+```
+open https://www.saucedemo.com/, then log in with standard_user and secret_sauce
+```
+
+A public demo account (the credentials are printed on the page). The agent reads
+the two fields from the prompt, types them, submits, and the session lands on the
+inventory grid — the page itself is the proof, not the status line.
+
+> Never put a real password in a prompt: prompt text is sent to the model provider.
+> This account is intentionally public.
+
+### Compound command: open, search, open the result
+
+<a href="docs/img/demo-wikipedia-search.gif"><img src="docs/img/demo-wikipedia-search.gif" alt="Searching Wikipedia and opening the first result" width="820"></a>
+
+```
+open https://www.wikipedia.org, then search for red panda and open the first result
+```
+
+Three tasks in one command, each verified before the next starts: the site loads
+(address bar), the search submits (results URL), the first result opens (the
+article is on screen). If any task fails, the run names it and stops.
 
 ## Architecture
 
@@ -220,7 +271,11 @@ setup.bat
 ```
 
 Then load the extension: `chrome://extensions` → Developer mode → **Load
-unpacked** → `extension/` → open the popup, add a key, Save, reload your tabs.
+unpacked** → `extension/` → open the popup, add a key, Save, reload your tabs:
+
+<p><img src="docs/img/popup.png" alt="Extension popup: provider, discovered model list, API key" width="360"></p>
+
+The Model list is discovered from the provider, so no model names are typed.
 Full detail, flags and troubleshooting: **[SETUP.md](SETUP.md)**.
 
 ---

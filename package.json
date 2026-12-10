@@ -11,6 +11,7 @@
     "dev": "tsx watch src/server.ts",
     "demo": "tsx src/demo.ts",
     "preflight": "node --import tsx setup/preflight.mts",
+    "eval": "node setup/eval-suite.mjs",
     "build": "tsc -p tsconfig.json && node setup/build.mjs",
     "start": "node dist/server.js",
     "build:extension": "tsc -p extension/tsconfig.json && prettier --write \"extension/src/*.js\"",

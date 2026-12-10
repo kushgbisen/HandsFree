@@ -8,7 +8,7 @@ import { lastHudFor, updateHud } from './hud.js';
 import { hasLLM, transcribeAudio, validateKey } from './llm.js';
 const queue = [];
 /** One command may not run forever: a demo must never stare at "Planning…". */
-const COMMAND_DEADLINE_MS = 45000;
+const COMMAND_DEADLINE_MS = 75000; // chains on heavy pages legitimately need this
 /** Controllers we aborted ourselves at the deadline — not the user's Stop. */
 const deadlineAborts = new WeakSet();
 let running = false;
