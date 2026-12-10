@@ -1,36 +1,15 @@
-# HandsFree — Setup Guide (Windows, fresh machine)
+# Setup — Windows
 
-Repo: **https://github.com/kushgbisen/HandsFree** (public, default branch `dev`).
-Product = the **Chrome extension** in `extension/` (voice + text control in your own
-browser profile). The Node server in `src/` is an optional Playwright twin that exposes
-the same agent over HTTP (`/command`, `/trace`, `/health`).
+Everything below is one command plus four clicks. No admin rights, no Visual
+Studio build tools, no Python.
 
-You need: Windows 10/11, PowerShell, internet for the first install only. After
-setup, voice recognition runs **offline** (Windows System.Speech, or local Whisper).
+## Requirements
 
-> **No Python, no Visual Studio Build Tools needed.** Every native dependency ships
-> prebuilt binaries (Playwright, onnxruntime, sharp, tokenizers). Scoop installs
-> per-user with no admin rights; winget is the fallback.
+- Windows 10/11
+- Internet for the first install only
+- An API key for planning (**Google AI Studio** — free — or **OpenCode Go**)
 
-## A. Bootstrap a bare machine (one paste)
-
-Open PowerShell and paste this. It installs a package manager (Scoop preferred,
-winget fallback), installs Git, clones the repo, then runs the full setup:
-
-```powershell
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-try { irm get.scoop.sh | iex } catch {}
-if (Get-Command scoop -ErrorAction SilentlyContinue) { scoop install git }
-elseif (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id Git.Git -e --accept-package-agreements --accept-source-agreements }
-git clone -b dev https://github.com/kushgbisen/HandsFree.git "$HOME\HandsFree"
-cd "$HOME\HandsFree"
-.\setup\setup-all.ps1
-```
-
-Close and reopen PowerShell afterwards if any later command says it's missing.
-
-## B. Full setup (one command)
+## 1. Run the setup script
 
 Double-click **`setup.bat`** in the repo root, or from a terminal:
 
@@ -39,89 +18,68 @@ cd "%USERPROFILE%\HandsFree"
 setup.bat
 ```
 
-`setup.bat` is just a wrapper: it runs the same PowerShell chain below with
-`-ExecutionPolicy Bypass` for that process only (nothing on your machine is changed),
-passes any arguments through (`setup.bat -Branch main`), and keeps the window open so
-you can read the result.
+It is self-contained (no PowerShell scripts to parse) and does the following:
 
-`setup.bat` is self-contained: it does **not** call the numbered `setup\*.ps1` files.
-Those are legacy. They are UTF-8 without a BOM, which Windows PowerShell 5.1
-mis-reads as ANSI and fails to parse (`Unexpected token ...`). If you want them
-usable again, either run them with PowerShell 7 (`pwsh`) or re-save them as
-UTF-8 **with BOM**.
+| Step         | Action                                                                                              |
+| ------------ | --------------------------------------------------------------------------------------------------- |
+| Tools        | Verifies `git`, `node >= 20`, `npm`; installs what is missing via `winget`, falling back to `scoop` |
+| Dependencies | `npm ci`                                                                                            |
+| Browser      | `npx playwright install chromium` (headless tests and fallback)                                     |
+| Extension    | `npm run build:extension` — compiles `extension/src/*.ts` to the `.js` the manifest loads           |
+| Config       | Creates `.env` from `.env.example` if absent; asks for a key once if none is saved                  |
+| Verify       | `npm run typecheck`, `npm run typecheck:extension`, `npm run build`                                 |
+| Tests        | `npm test` (~1 minute, optional — Ctrl+C to skip)                                                   |
+| Speech       | Checks the in-box Windows `System.Speech` engine for offline voice                                  |
 
-This runs, in order:
+Flags: `setup.bat /skiptools` (skip tool installation), `setup.bat /skiptests`.
+Re-running is always safe.
 
-| Script                           | Does                                                                                                          |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `setup/00-install-tools.ps1`     | Scoop (or winget fallback), Git, Node LTS >= 20, Chrome — skips what's present                                |
-| `setup/01-clone-and-install.ps1` | Clone/update + `npm ci` + **extension JS build** + Playwright Chromium + `.env` + key prompt                  |
-| `setup/02-verify.ps1`            | Node, deps, Playwright Chromium, server typecheck/build, **extension typecheck/build**, Windows speech engine |
-| `setup/03-warmup.ps1`            | Pre-downloads the local Whisper model (~40 MB) so `set speech to local` is instant                            |
+## 2. Load the extension
 
-Each script also runs standalone. Re-running is always safe. `01` will prompt you
-to paste your **API key** (masked) — it's stored in `.env`.
+1. Open `chrome://extensions`
+2. Enable **Developer mode** (top right)
+3. Click **Load unpacked** and select the `extension` folder
+4. Open the HandsFree popup: choose a provider, paste the key, click **Save**
+5. **Reload your open tabs** so the content script is injected
 
-## C. Start the demo
+The pill appears at the bottom right of every page. Click the mic or type a
+command.
 
-The demo is the **Chrome extension** — it runs in your own profile, with your own logins.
+> The popup's **Model** list is discovered from the provider. Prefer a
+> `flash-lite`-class model: measured ~1 s per decision versus ~8 s for a
+> `*-pro` reasoning model, which makes multi-step runs feel broken.
 
-1. `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select the `extension` folder.
-2. Open the popup: pick a provider (Google AI Studio or OpenCode Go), paste the key, **Save**.
-   The Model dropdown fills itself from the provider — choose a `flash-lite`-class model (~1s per step).
-3. Reload your open tabs. The pill appears bottom-right; tap the mic or type, e.g.
-   `open news.ycombinator.com, then what is the title of the top story on this page?`
+## 3. Optional: the localhost agent
 
-The localhost server is optional — it exposes the Playwright agent's API (`/command`, `/trace`,
-`/health`) and there is no landing page any more:
-
-```powershell
-cd "$HOME\HandsFree"
-npm run dev
-```
-
-Rehearse the same flows with zero mic/model risk:
+The Chrome extension is the product. The Node server is an optional second
+runtime that drives its own Playwright browser and exposes the same agent over
+HTTP (`/command`, `/trace`, `/health`). There is no web UI.
 
 ```powershell
-npm run demo
+npm run dev          # starts on PORT, or the next free one
+npm run preflight     # readiness check: key, browser, target sites
+npm run demo          # rehearses commands through /command (no mic needed)
 ```
-
-## D. Speech-to-text tiers (auto + live-switchable)
-
-| Tier    | How                                   | Needs                                    |
-| ------- | ------------------------------------- | ---------------------------------------- |
-| Windows | `set speech to windows` (the default) | nothing — offline, in-box System.Speech  |
-| Local   | `set speech to local`                 | Whisper tiny.en (~40 MB, cached by `03`) |
-| Cloud   | `set speech to gemini` / `whisper`    | a key + internet (best accuracy)         |
-| Browser | `set speech to browser`               | Chrome Web Speech API                    |
-
-Switch by voice/typed command, the `/stt` endpoint, or the HUD dropdown.
-
-## E. AI model (planner)
-
-`01` sets `LLM_PROVIDER=opencode` and asks for your key. Default model is
-`deepseek-v4-pro` (reliable); set `OPENCODE_MODEL=deepseek-v4.1-flash` for a faster
-but slightly flakier planner.
-
-## Daily workflow
-
-```powershell
-git pull            # stay current (dev branch)
-npm ci              # only when package-lock.json changed
-npm run dev
-```
-
-Commits follow Conventional Commits (`npm run commit`). Branch: `dev`.
 
 ## Troubleshooting
 
-| Symptom                               | Fix                                                                                          |
-| ------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `scoop`/`git`/`node` "not recognized" | Open a NEW terminal (PATH), or re-run `setup-all.ps1`                                        |
-| Scoop install failed                  | `00-install-tools.ps1` auto-falls back to winget; or install winget from the Microsoft Store |
-| Script won't run (execution policy)   | `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force`                                 |
-| `npm ci` fails                        | Node >= 20 required; re-run `00-install-tools.ps1`                                           |
-| Mic transcribes nothing               | `set speech to windows` (or `local`); check Settings → Speech for English (US)               |
-| Mic permission blocked                | Chrome → 🔒 → allow Microphone; reload the page                                              |
-| Port 3000 in use (`npm run dev`)      | Old server still running — kill it, only one at a time                                       |
-| Whisper slow on first `local` use     | Run `setup\03-warmup.ps1` (downloads the model once)                                         |
+| Symptom                             | Fix                                                                                                                      |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `git`/`node`/`npm` "not recognized" | Close the window, open a **new** terminal, run `setup.bat` again                                                         |
+| Pill says **BASIC**                 | No key saved for the selected provider — open the popup and Save                                                         |
+| Every step takes ~8 s               | The popup is on a slow reasoning model — pick a `flash-lite` model                                                       |
+| `signal timed out`                  | Provider too slow or unreachable; the pill now names this explicitly                                                     |
+| Voice does nothing                  | Gemini key needed for voice in the extension (OpenCode Go is text-only); on the server, Windows offline speech covers it |
+| Extension changes not visible       | `npm run build:extension`, then reload the extension in `chrome://extensions`                                            |
+| Port already in use                 | The server picks the next free port and prints it                                                                        |
+
+## Before a demo
+
+```powershell
+npm run preflight
+```
+
+It verifies the model key with a real decision call, launches the browser,
+checks the four demo sites are reachable, and flags sites that bot-block the
+agent (`google.com` on a fresh IP, for example). See **README.md → Verified
+behaviour** for the command set that has been measured end-to-end.
